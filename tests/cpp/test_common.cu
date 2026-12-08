@@ -183,8 +183,9 @@ std::pair<scale_inv_meta, scale_inv_meta> get_scales(const NVTEShape& shape,
     size_t first_dim = first_dimension(shape_vec);
     size_t last_dim = last_dimension(shape_vec);
 
-    NVTE_CHECK(last_dim % 32 == 0);
-    NVTE_CHECK(first_dim % 32 == 0);
+    // Two FP4 values per byte; the dimensions need not be multiples of the block size (16): the
+    // scales are padded.
+    NVTE_CHECK(last_dim % 2 == 0);
 
     scale_inv_meta ret_rowwise, ret_colwise;
 
@@ -428,6 +429,10 @@ Tensor::Tensor(const std::string& name,
 
 void Tensor::set_tensor_amax_nullptr() {
   tensor_.set_amax(nullptr, DType::kFloat32, tensor_.defaultShape);
+}
+
+void Tensor::set_tensor_scale_nullptr() {
+  tensor_.set_scale(nullptr, DType::kFloat32, tensor_.defaultShape);
 }
 
 void Tensor::set_with_gemm_swizzled_scales(bool with_gemm_swizzled_scales) {

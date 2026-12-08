@@ -259,6 +259,8 @@ list(APPEND transformer_engine_cpp_sources
      cast/nvfp4/rtc_dispatch.cpp
      gemm/config.cpp
      normalization/common.cpp
+     normalization/backend_selection.cpp
+     normalization/dispatch.cpp
      normalization/rtc_dispatch.cpp
      normalization/layernorm/ln_api.cpp
      normalization/rmsnorm/rmsnorm_api.cpp
@@ -296,6 +298,7 @@ list(APPEND transformer_engine_cuda_sources
      gemm/cublaslt_batched_gemm.cu
      gemm/cublaslt_gemm.cu
      gemm/cublaslt_grouped_gemm.cu
+     normalization/amax.cu
      normalization/layernorm/ln_bwd_semi_cuda_kernel.cu
      normalization/layernorm/ln_fwd_cuda_kernel.cu
      normalization/rmsnorm/rmsnorm_bwd_semi_cuda_kernel.cu

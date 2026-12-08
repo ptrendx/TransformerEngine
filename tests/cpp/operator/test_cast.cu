@@ -15,26 +15,11 @@
 #include <gtest/gtest.h>
 
 #include <transformer_engine/cast.h>
-#include "../test_common.h"
+#include "test_quantization_reference.h"
 
 using namespace transformer_engine;
 
 namespace {
-
-template <typename InputType, typename OutputType>
-void compute_ref(const InputType *data, OutputType *output_c,
-                 const size_t size,
-                 float *amax, float scale) {
-  using compute_t = float;
-  compute_t current_max = -1e100;
-  for (size_t i = 0; i < size; ++i) {
-      compute_t current = static_cast<compute_t>(data[i]);
-      current_max = fmaxf(current_max, fabsf(current));
-      output_c[i] = OutputType(scale * current);
-  }
-  *amax = current_max;
-}
-
 
 // delayed tensor scaling test
 template <typename InputType, typename OutputType>
@@ -57,10 +42,9 @@ void performTest(const std::vector<size_t>& shape) {
 
   nvte_quantize(input.data(), output_c.data(), 0);
 
-  float ref_amax;
-
-  compute_ref<InputType, OutputType>(input.rowwise_cpu_dptr<InputType>(), ref_output_c.get(),
-                                     full_size, &ref_amax, ref_scale);
+  float ref_amax = -std::numeric_limits<float>::infinity();
+  reference_scale_and_cast(input.rowwise_cpu_dptr<InputType>(), ref_output_c.get(),
+                           full_size, ref_scale, &ref_amax);
 
   cudaDeviceSynchronize();
   auto err = cudaGetLastError();

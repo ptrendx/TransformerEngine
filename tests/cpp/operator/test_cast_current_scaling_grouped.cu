@@ -21,6 +21,7 @@
 #include <transformer_engine/cast.h>
 #include <transformer_engine/recipe.h>
 #include "../test_common.h"
+#include "test_quantization_reference.h"
 #include "transformer_engine/transformer_engine.h"
 
 using namespace transformer_engine;
@@ -35,46 +36,6 @@ enum ShapeRepresentation {
 };
 
 enum ScalingDirection { ROWWISE = 0, COLWISE = 1, BOTH = 2 };
-
-// Reference per-group amax / scale / scale_inv for FP8 current (tensor) scaling.
-// Mirrors compute_scale_from_amax on device (epsilon floor, __fdiv_rn, FLT_MAX
-// for non-representable scales) with force_pow_2_scales disabled.
-template <typename InputType>
-void compute_amax_scale_ref(const InputType *data, const size_t size, float *amax_ptr,
-                            float *scale_ptr, float *scale_inv_ptr, const float max_fp8,
-                            const float epsilon) {
-  float current_max = 0.0f;
-  for (size_t i = 0; i < size; ++i) {
-    const float current = static_cast<float>(data[i]);
-    current_max = fmaxf(current_max, fabsf(current));
-  }
-  *amax_ptr = current_max;
-
-  float clamp_amax = current_max;
-  if (clamp_amax < epsilon) {
-    clamp_amax = epsilon;
-  }
-
-  float scale = 1.0f;
-  float scale_inv = 1.0f;
-  if (std::isinf(clamp_amax) || clamp_amax == 0.0f || std::isnan(clamp_amax)) {
-    *scale_ptr = scale;
-    *scale_inv_ptr = scale_inv;
-    return;
-  }
-
-  scale = max_fp8 / clamp_amax;
-  if (std::isinf(scale)) {
-    scale = std::numeric_limits<float>::max();
-  }
-  if (std::isnan(scale)) {
-    scale = 1.0f;
-  }
-  scale_inv = 1.0f / scale;
-
-  *scale_ptr = scale;
-  *scale_inv_ptr = scale_inv;
-}
 
 // Element-wise comparison that tolerates round-to-nearest ambiguity (a quantized
 // value that lands exactly between two representable FP8 values may round either
@@ -153,8 +114,9 @@ void performTest(const ShapeRepresentation shape_rep, const size_t num_tensors,
     const size_t base = offsets_h[t];
     const size_t group_elts = M * K;
 
-    compute_amax_scale_ref<InputType>(in_data.data() + base, group_elts, &ref_amax[t],
-                                      &ref_scale[t], &ref_scale_inv[t], max_fp8, /*epsilon=*/0.0f);
+    ref_amax[t] = reference_amax(in_data.data() + base, group_elts);
+    ref_scale[t] = reference_fp8_scale(ref_amax[t], max_fp8);
+    ref_scale_inv[t] = 1.f / ref_scale[t];
 
     const float scale = ref_scale[t];
     for (size_t i = 0; i < M; ++i) {

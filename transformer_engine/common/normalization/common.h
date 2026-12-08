@@ -74,7 +74,8 @@ TupleKeyType get_key(NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType,
                      NVTE_Norm_Stage NormStage, DType wtype, DType itype, DType otype, DType ctype,
                      uint64_t batch_size, uint64_t hidden_size, bool zero_centered_gamma,
                      bool is_tuned, NVTEScalingMode mode = NVTE_DELAYED_TENSOR_SCALING,
-                     bool training = true, bool gamma_in_weight_dtype = false);
+                     bool stats = true, bool columnwise = false,
+                     bool gamma_in_weight_dtype = false);
 
 template <typename KernelParamsType>
 class TeNormalizationRegistry {
@@ -109,6 +110,14 @@ class TeNormalizationRegistry {
     else
       getInstance().general_function_map[general_key].emplace(hidden_size, std::move(func));
     return 0;
+  }
+
+  // Whether getKernel finds a kernel for the key.
+  static bool hasKernel(TupleKeyType key) {
+    auto& instance = getInstance();
+    const auto& [general_key, batch_size, hidden_size, is_tuned] = key;
+    return (is_tuned && instance.tuned_function_map.count(key) != 0) ||
+           instance.general_function_map.count(general_key) != 0;
   }
 
   static Function getKernel(TupleKeyType key) {
@@ -186,7 +195,7 @@ class CudnnNormalizationPlan : public NormalizationPlanBase {
                          DType itype, DType otype, DType ctype, const size_t batch_size,
                          const size_t hidden_size, const size_t sm_count,
                          const bool zero_centered_gamma, const NVTEScalingMode mode,
-                         const bool training);
+                         const bool stats, const bool columnwise);
 
   Shape getWorkspaceShape() const override;
 
@@ -212,7 +221,10 @@ class CudnnNormalizationPlan : public NormalizationPlanBase {
       _eps, _mean, _rsigma, _z, _z_scale, _one_for_div, _z_scale_inv, _amax, _z_fp8;
   // MX FWD
   std::shared_ptr<fe::graph::Tensor_attributes> _z_mx_row, _z_mx_col, _sf_row, _sf_col;
-  const bool _training;
+  // Whether the graph writes the statistics (mean and inverse variance), and the column-wise
+  // MXFP8 outputs.
+  const bool _stats;
+  const bool _columnwise;
   // BWD
   std::shared_ptr<fe::graph::Tensor_attributes> _dz, _dx, _dgamma, _dbeta, _add;
 
@@ -228,12 +240,14 @@ class NormalizationPlanRegistry {
     return instance;
   }
 
+  // The plan of the backend, created on first use and cached. For cuDNN, null if cuDNN cannot
+  // build a graph for the configuration (also cached), so that the caller can fall back.
   NormalizationPlanBase* getNormalizationPlan(
       NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType, NVTE_Norm_Stage NormStage,
       DType wtype, DType itype, DType otype, const size_t batch_size, const size_t hidden_size,
       const size_t sm_count, const bool zero_centered_gamma, const bool is_aligned,
-      const NVTEScalingMode mode = NVTE_DELAYED_TENSOR_SCALING, const bool training = true,
-      const bool gamma_in_weight_dtype = false);
+      const NVTEScalingMode mode = NVTE_DELAYED_TENSOR_SCALING, const bool stats = true,
+      const bool columnwise = false, const bool gamma_in_weight_dtype = false);
 
  private:
   NormalizationPlanRegistry() {}
@@ -305,11 +319,43 @@ bool is_ptr_aligned(const Args*... ptrs) {
   return ((reinterpret_cast<uintptr_t>(ptrs) % Alignment == 0) && ...);
 }
 
-bool use_cudnn_norm_fwd();
-bool use_cudnn_norm_bwd();
+// The selection of cuDNN set by NVTE_NORM_FWD_USE_CUDNN / NVTE_NORM_BWD_USE_CUDNN (unset, 0 or 1)
+// or by nvte_enable_cudnn_norm_fwd / nvte_enable_cudnn_norm_bwd (see backend_selection.h).
+enum class CudnnNormMode { kDefault, kDisabled, kForced };
+CudnnNormMode cudnn_norm_fwd_mode();
+CudnnNormMode cudnn_norm_bwd_mode();
+
+// Whether Transformer Engine's CUDA kernels (not the fused RMSNorm + MXFP8 one) have a kernel for
+// the stage and types (otype: the output type of the forward, the weight type of the backward).
+bool te_norm_kernel_available(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, DType wtype, DType itype,
+                              DType otype);
+
+// Name of the operation in diagnostics.
+inline const char* norm_op_name(NVTE_Norm_Type norm, NVTE_Norm_Stage stage) {
+  if (stage == NVTE_Norm_Stage::Forward) {
+    return norm == NVTE_Norm_Type::LayerNorm ? "LayerNorm forward" : "RMSNorm forward";
+  }
+  if (norm == NVTE_Norm_Type::LayerNorm) return "LayerNorm backward";
+  return stage == NVTE_Norm_Stage::BackwardAdd ? "RMSNorm backward with add" : "RMSNorm backward";
+}
+
+// Checks, before anything is written, that the workspace holds the bytes the call needs. The
+// workspace must come from the workspace query made under the same configuration (environment
+// variables and runtime switches that select the backend, multiprocessor count, tensor shapes and
+// types).
+// Reduces the FP32 *value into *amax (atomic maximum, as the normalization kernels reduce their
+// amax), in a kernel on the stream.
+void reduce_amax(float* amax, const float* value, cudaStream_t stream);
+
+inline void check_norm_workspace(const Tensor& workspace, const size_t needed, const char* name) {
+  const size_t provided = workspace.data.buffer_size_bytes();
+  NVTE_CHECK(provided >= needed, name, ": the workspace of ", provided,
+             " bytes is smaller than the ", needed,
+             " bytes this call needs. Allocate the workspace that the workspace query returns, "
+             "made under the same configuration as the call.");
+}
 
 bool& use_zero_centered_gamma_in_weight_dtype();
-bool use_cudnn_mxfp8_norm_output_in_input_dtype();
 
 // RMSNorm forward with MXFP8 output by Transformer Engine's fused kernel
 // (rmsnorm/rmsnorm_fwd_mxfp8.cu), which also writes GEMM-swizzled scaling factors.

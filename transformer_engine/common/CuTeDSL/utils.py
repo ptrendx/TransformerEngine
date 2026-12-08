@@ -230,6 +230,43 @@ def pack_f32x2(lo: Float32, hi: Float32) -> Int64:
     )
 
 
+def target_arch_major() -> int:
+    """The major compute capability of the target of the kernel being traced (evaluated at trace
+    time)."""
+    # pylint: disable=import-outside-toplevel
+    from cutlass.cutlass_dsl import BaseDSL
+
+    return BaseDSL._get_dsl().get_arch_enum().major  # pylint: disable=protected-access
+
+
+def packed_f32x2_supported() -> bool:
+    """Whether the target of the kernel being traced has the packed FP32 pair instructions
+    (add/sub/mul/fma .f32x2: sm_100 and newer). Evaluated at trace time."""
+    return target_arch_major() >= 10
+
+
+def f32x2_ptx(op: str, dst: str, srcs) -> str:
+    """PTX of `<op> dst, srcs...` on packed FP32 pairs (.b64 operands, low element first): the
+    .f32x2 instruction where packed_f32x2_supported, otherwise the scalar .f32 instruction on
+    each element, with the same rounding (op is e.g. "add.rn", "mul.rn", "fma.rn"; a packed
+    instruction without a rounding modifier rounds to nearest, so its scalar form gets .rn,
+    which also keeps it from being contracted). For use in an inline PTX block; the operands are
+    PTX register names or {$r}/{$w} placeholders."""
+    if packed_f32x2_supported():
+        return f"{op}.f32x2 {dst}, {', '.join(srcs)};\n"
+    if "." not in op:
+        op += ".rn"
+    n = len(srcs)
+    lanes = [[f"_x2_{i}_{h}" for h in ("lo", "hi")] for i in range(n + 1)]
+    regs = ", ".join(r for pair in lanes for r in pair)
+    body = "".join(f"mov.b64 {{{lanes[i][0]}, {lanes[i][1]}}}, {s};\n" for i, s in enumerate(srcs))
+    for h in range(2):
+        operands = ", ".join(lanes[i][h] for i in range(n))
+        body += f"{op}.f32 {lanes[n][h]}, {operands};\n"
+    body += f"mov.b64 {dst}, {{{lanes[n][0]}, {lanes[n][1]}}};\n"
+    return f"{{\n.reg.f32 {regs};\n{body}}}\n"
+
+
 @cute.jit
 def unpack_i64_to_i32x2(v: Int64):
     """Split a 64-bit value into (lo, hi) 32-bit halves.

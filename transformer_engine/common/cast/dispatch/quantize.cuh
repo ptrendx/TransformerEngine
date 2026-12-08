@@ -37,6 +37,19 @@
 namespace transformer_engine {
 namespace dispatch {
 
+// MXFP8 device code and NVFP4 tensor maps require compute capability 10.0 or newer.
+inline void check_quantize_arch(const NVTEScalingMode scaling_mode) {
+  const bool mxfp8 = scaling_mode == NVTE_MXFP8_1D_SCALING;
+  if (!mxfp8 && scaling_mode != NVTE_NVFP4_1D_SCALING) {
+    return;
+  }
+  const int sm_arch = cuda::sm_arch();
+  NVTE_CHECK(sm_arch >= 100, mxfp8 ? "MXFP8" : "NVFP4",
+             " quantization is not supported on compute capability ", sm_arch / 10, ".",
+             sm_arch % 10, sm_arch == 90 ? " (Hopper)" : "",
+             "; it requires compute capability 10.0 or newer.");
+}
+
 // The activation table to read for OP, if any. Tables apply to BF16 inputs of the activations
 // that have one, when NVTE_ACTIVATION_TABLE=1. The first call per device builds the table.
 template <typename ParamOP, float (*OP)(float, const ParamOP &)>
@@ -56,6 +69,7 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
 
   const Tensor *input_tensor = convertNVTETensorCheck(input);
   Tensor *output_tensor = convertNVTETensorCheck(output);
+  check_quantize_arch(output_tensor->scaling_mode);
 
   // Quantization config
   QuantizationConfig quant_config_cpp;
@@ -262,6 +276,7 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
   const Tensor *input_tensor = convertNVTETensor(input);
 
   Tensor *output_tensor = convertNVTETensorCheck(output);
+  check_quantize_arch(output_tensor->scaling_mode);
   Tensor *dbias_tensor = convertNVTETensor(dbias);
   Tensor *workspace_tensor = convertNVTETensor(workspace);
 
@@ -483,6 +498,7 @@ void group_quantize_fwd_host_aware_helper(const NVTETensor input, NVTETensor *ou
 
   // Take the scaling mode of the first output tensor
   auto scaling_mode = output_tensors[0]->scaling_mode;
+  check_quantize_arch(scaling_mode);
 
   // Dispatch to quantization kernel depending on data format
   switch (scaling_mode) {
@@ -537,6 +553,7 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
   using namespace detail;
 
   NVTEScalingMode scaling_mode = nvte_grouped_tensor_scaling_mode(output);
+  check_quantize_arch(scaling_mode);
 
   const NVTEGroupedTensor activation = nullptr;
   NVTEGroupedTensor dbias = nullptr;
@@ -631,6 +648,7 @@ void group_scaled_swiglu_fwd_helper(const NVTEGroupedTensor input, const NVTETen
   using namespace detail;
 
   NVTEScalingMode scaling_mode = nvte_grouped_tensor_scaling_mode(output);
+  check_quantize_arch(scaling_mode);
 
   const GroupedTensor *input_tensor = convertNVTEGroupedTensorCheck(input);
   GroupedTensor *output_tensor = convertNVTEGroupedTensorCheck(output);
@@ -669,6 +687,7 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
   using namespace detail;
 
   NVTEScalingMode scaling_mode = nvte_grouped_tensor_scaling_mode(output);
+  check_quantize_arch(scaling_mode);
 
   const GroupedTensor *grad_tensor = convertNVTEGroupedTensorCheck(grad);
   const GroupedTensor *input_tensor = convertNVTEGroupedTensor(input);

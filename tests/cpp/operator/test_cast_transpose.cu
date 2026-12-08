@@ -15,29 +15,11 @@
 #include <gtest/gtest.h>
 
 #include <transformer_engine/cast.h>
-#include "../test_common.h"
+#include "test_quantization_reference.h"
 
 using namespace transformer_engine;
 
 namespace {
-
-template <typename InputType, typename OutputType>
-void compute_ref(const InputType *data, OutputType *output_c, OutputType *output_t,
-                 const size_t N, const size_t H,
-                 float *amax, float scale) {
-  using compute_t = float;
-  compute_t current_max = -1e100;
-  for (size_t i = 0; i < N; ++i) {
-    for (size_t j = 0; j < H; ++j) {
-      compute_t current = static_cast<compute_t>(data[i * H + j]);
-      current_max = fmaxf(current_max, fabsf(current));
-      output_c[i * H + j] = OutputType(scale * current);
-      output_t[j * N + i] = OutputType(scale * current);
-    }
-  }
-  *amax = current_max;
-}
-
 
 // delayed tensor scaling test
 template <typename InputType, typename OutputType>
@@ -51,7 +33,6 @@ void performTest(const size_t N, const size_t H) {
   Tensor output("output", std::vector<size_t>{ N, H }, otype, true, true);
 
   std::unique_ptr<OutputType[]> ref_output_c = std::make_unique<OutputType[]>(N * H);
-  std::unique_ptr<OutputType[]> ref_output_t = std::make_unique<OutputType[]>(N * H);
 
   fillUniform(&input);
   setRandomScale(&output);
@@ -59,9 +40,10 @@ void performTest(const size_t N, const size_t H) {
 
   nvte_quantize(input.data(), output.data(), 0);
 
-  float ref_amax;
-  compute_ref<InputType, OutputType>(input.rowwise_cpu_dptr<InputType>(), ref_output_c.get(),
-                                     ref_output_t.get(), N, H, &ref_amax, ref_scale);
+  float ref_amax = -std::numeric_limits<float>::infinity();
+  reference_scale_and_cast(input.rowwise_cpu_dptr<InputType>(), ref_output_c.get(),
+                           N * H, ref_scale, &ref_amax);
+  const auto ref_output_t = reference_transpose(ref_output_c.get(), N, H);
 
   cudaDeviceSynchronize();
   auto err = cudaGetLastError();
@@ -74,7 +56,7 @@ void performTest(const size_t N, const size_t H) {
   }
   auto [atol, rtol] = getTolerances(otype);
   compareResults("output_c", output, ref_output_c.get(), true, atol, rtol);
-  compareResults("output_t", output, ref_output_t.get(), false, atol, rtol);
+  compareResults("output_t", output, ref_output_t.data(), false, atol, rtol);
 }
 
 

@@ -313,6 +313,8 @@ class Tensor {
   int nvfp4_e4m3_max() const;
 
   void set_tensor_amax_nullptr();
+  // FP8 tensor with an amax but no scale: the output of current scaling
+  void set_tensor_scale_nullptr();
 
   void set_with_gemm_swizzled_scales(bool with_gemm_swizzled_scales);
   void set_row_scaled_nvfp4(bool row_scaled_nvfp4);

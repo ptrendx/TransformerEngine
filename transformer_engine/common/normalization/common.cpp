@@ -8,6 +8,7 @@
 
 #include "common.h"
 
+#include <atomic>
 #include <bitset>
 #include <cstdint>
 #include <cstdlib>
@@ -39,25 +40,25 @@ Compute always in FP32
 namespace transformer_engine {
 namespace normalization {
 
-cudnn_frontend::NormFwdPhase_t get_cudnn_forward_phase(const bool training) {
-  return training ? cudnn_frontend::NormFwdPhase_t::TRAINING
-                  : cudnn_frontend::NormFwdPhase_t::INFERENCE;
+cudnn_frontend::NormFwdPhase_t get_cudnn_forward_phase(const bool stats) {
+  return stats ? cudnn_frontend::NormFwdPhase_t::TRAINING
+               : cudnn_frontend::NormFwdPhase_t::INFERENCE;
 }
 
 TupleKeyType get_key(NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType,
                      NVTE_Norm_Stage NormStage, DType wtype, DType itype, DType otype, DType ctype,
                      uint64_t batch_size, uint64_t hidden_size, bool zero_centered_gamma,
-                     bool is_tuned, NVTEScalingMode mode, bool training,
+                     bool is_tuned, NVTEScalingMode mode, bool stats, bool columnwise,
                      bool gamma_in_weight_dtype) {
   static_assert(NVTE_INVALID_SCALING < 1024,
                 "This function assumes at most 10 bits used in the scaling mode.");
   static_assert(kNVTENumTypes < 32, "This function assumes at most 5 bits used in the NVTEDType");
-  uint64_t general_key = static_cast<uint64_t>(itype) | (static_cast<uint64_t>(otype) << 5) |
-                         (static_cast<uint64_t>(ctype) << 10) |
-                         (static_cast<uint64_t>(wtype) << 15) | (uint64_t(NormType) << 20) |
-                         (uint64_t(NormStage)) << 22 | (uint64_t(NormBackend) << 24) |
-                         (uint64_t(zero_centered_gamma) << 26) | (uint64_t(mode) << 27) |
-                         (uint64_t(training) << 37) | (uint64_t(gamma_in_weight_dtype) << 38);
+  uint64_t general_key =
+      static_cast<uint64_t>(itype) | (static_cast<uint64_t>(otype) << 5) |
+      (static_cast<uint64_t>(ctype) << 10) | (static_cast<uint64_t>(wtype) << 15) |
+      (uint64_t(NormType) << 20) | (uint64_t(NormStage)) << 22 | (uint64_t(NormBackend) << 24) |
+      (uint64_t(zero_centered_gamma) << 26) | (uint64_t(mode) << 27) | (uint64_t(stats) << 37) |
+      (uint64_t(gamma_in_weight_dtype) << 38) | (uint64_t(columnwise) << 39);
   return std::make_tuple(general_key, batch_size, hidden_size, is_tuned);
 }
 
@@ -200,15 +201,14 @@ void TeNormalizationPlan<BackwardKernelParams>::execute(void* x_dptr, void* gamm
   _kernel(_launch_params, false);
 }
 
-CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Norm_Stage NormStage,
-                                               DType wtype, DType itype, DType otype, DType ctype,
-                                               const size_t batch_size, const size_t hidden_size,
-                                               const size_t sm_count,
-                                               const bool zero_centered_gamma,
-                                               const NVTEScalingMode mode, bool training)
+CudnnNormalizationPlan::CudnnNormalizationPlan(
+    NVTE_Norm_Type NormType, NVTE_Norm_Stage NormStage, DType wtype, DType itype, DType otype,
+    DType ctype, const size_t batch_size, const size_t hidden_size, const size_t sm_count,
+    const bool zero_centered_gamma, const NVTEScalingMode mode, bool stats, bool columnwise)
     : _fp8_out(is_fp8_dtype(otype)),
       _zero_centered(zero_centered_gamma),
-      _training(training),
+      _stats(stats),
+      _columnwise(columnwise),
       _norm_stage(NormStage),
       _norm_type(NormType) {
   static_assert(CUDNN_FRONTEND_VERSION >= 10601,
@@ -287,35 +287,29 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Nor
                                 .set_stride({hidden_dim, 1, hidden_dim, hidden_dim})
                                 .set_data_type(get_cudnn_fe_dtype(wtype)));
       auto norm_options = fe::graph::Layernorm_attributes()
-                              .set_forward_phase(get_cudnn_forward_phase(_training))
+                              .set_forward_phase(get_cudnn_forward_phase(_stats))
                               .set_epsilon(_eps)
                               .set_compute_data_type(get_cudnn_fe_dtype(ctype));
       auto ret = _graph.layernorm(_x, _gamma, _beta, norm_options);
       std::tie(_z, _mean, _rsigma) = std::make_tuple(ret[0], ret[1], ret[2]);
-      if (_training) _mean->set_output(true).set_data_type(get_cudnn_fe_dtype(ctype));
+      if (_stats) _mean->set_output(true).set_data_type(get_cudnn_fe_dtype(ctype));
     } else {
       auto norm_options = fe::graph::Rmsnorm_attributes()
-                              .set_forward_phase(get_cudnn_forward_phase(_training))
+                              .set_forward_phase(get_cudnn_forward_phase(_stats))
                               .set_epsilon(_eps)
                               .set_compute_data_type(get_cudnn_fe_dtype(ctype));
       auto ret = _graph.rmsnorm(_x, _gamma, norm_options);
       std::tie(_z, _rsigma) = std::make_tuple(ret[0], ret[1]);
     }
 
-    if (_training) _rsigma->set_output(true).set_data_type(get_cudnn_fe_dtype(ctype));
+    if (_stats) _rsigma->set_output(true).set_data_type(get_cudnn_fe_dtype(ctype));
 
-    auto ZDtype = _fp8_out ? ctype : otype;
-    if (_fp8_out) {
-      const bool use_input_dtype = cudnnGetVersion() >= 92500 && _ndim_scale_block == 1 &&
-                                   use_cudnn_mxfp8_norm_output_in_input_dtype();
-      if (use_input_dtype) {
-        NVTE_WARN(
-            "The cuDNN MXFP8 normalization intermediate output uses the input dtype (itype) "
-            "instead of the compute dtype; otype still applies to the final quantized output.");
-        ZDtype = itype;
-      }
-    }
-    _z->set_output(!_fp8_out).set_data_type(get_cudnn_fe_dtype(ZDtype));
+    // The cuDNN fused MXFP8 engine requires the virtual norm output to match the input dtype.
+    const bool use_input_dtype = _fp8_out && mode == NVTE_MXFP8_1D_SCALING &&
+                                 (itype == DType::kFloat16 || itype == DType::kBFloat16) &&
+                                 cudnnGetVersion() >= 92500;
+    const DType norm_output_dtype = use_input_dtype ? itype : (_fp8_out ? ctype : otype);
+    _z->set_output(!_fp8_out).set_data_type(get_cudnn_fe_dtype(norm_output_dtype));
 
     if (_fp8_out) {
       if (_ndim_scale_block == 0) {  // tensor_scaling
@@ -361,7 +355,7 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Nor
         _z_mx_row->set_output(true).set_data_type(get_cudnn_fe_dtype(otype));
         _sf_row->set_output(true).set_data_type(fe::DataType_t::FP8_E8M0);  //TODO
 
-        if (_training) {
+        if (_columnwise) {
           auto mx_quantize_col_opts = fe::graph::Block_scale_quantize_attributes()
                                           .set_block_size(32)
                                           .set_axis(0)
@@ -457,11 +451,11 @@ void CudnnNormalizationPlan::execute(Tensor* z, void* x_dptr, void* gamma_dptr, 
   // Binding data pointers to graph tensors
   _variant_pack = {{_x, x_dptr}, {_eps, eps_dptr}};
 
-  if (_training) _variant_pack.insert({{_rsigma, rsigma_dptr}});
+  if (_stats) _variant_pack.insert({{_rsigma, rsigma_dptr}});
 
   if (_norm_type == NVTE_Norm_Type::LayerNorm) {
     _variant_pack.insert({{_beta, beta_dptr}});
-    if (_training) _variant_pack.insert({{_mean, mean_dptr}});
+    if (_stats) _variant_pack.insert({{_mean, mean_dptr}});
   }
 
   if (_zero_centered)
@@ -478,7 +472,7 @@ void CudnnNormalizationPlan::execute(Tensor* z, void* x_dptr, void* gamma_dptr, 
                           {_z_fp8, z->data.dptr}});
   } else if (_fp8_out && _ndim_scale_block == 1) {
     _variant_pack.insert({{_z_mx_row, z->data.dptr}, {_sf_row, z->scale_inv.dptr}});
-    if (_training)
+    if (_columnwise)
       _variant_pack.insert(
           {{_z_mx_col, z->columnwise_data.dptr}, {_sf_col, z->columnwise_scale_inv.dptr}});
   } else {
@@ -522,12 +516,13 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
     NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType, NVTE_Norm_Stage NormStage, DType wtype,
     DType itype, DType otype, const size_t batch_size, const size_t hidden_size,
     const size_t sm_count, const bool zero_centered_gamma, const bool is_aligned,
-    const NVTEScalingMode mode, const bool training, const bool gamma_in_weight_dtype) {
+    const NVTEScalingMode mode, const bool stats, const bool columnwise,
+    const bool gamma_in_weight_dtype) {
   const DType ctype = DType::kFloat32;
   bool is_tuned = is_aligned && (batch_size % 4 == 0);
   auto key =
       get_key(NormBackend, NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size,
-              zero_centered_gamma, is_tuned, mode, training, gamma_in_weight_dtype);
+              zero_centered_gamma, is_tuned, mode, stats, columnwise, gamma_in_weight_dtype);
 
   // Plans retain device-specific cuDNN handles and kernel launch parameters.
   auto& normalizationPlanMap = normalizationPlanMaps[cuda::current_device()];
@@ -538,9 +533,15 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
 
   std::unique_ptr<NormalizationPlanBase> plan;
   if (NormBackend == NVTE_Norm_Backend::Cudnn) {
-    plan = std::make_unique<CudnnNormalizationPlan>(NormType, NormStage, wtype, itype, otype, ctype,
-                                                    batch_size, hidden_size, sm_count,
-                                                    zero_centered_gamma, mode, training);
+    // A configuration for which cuDNN builds no graph (unsupported types or shapes) gets a null
+    // plan, so that the caller falls back to another backend.
+    try {
+      plan = std::make_unique<CudnnNormalizationPlan>(NormType, NormStage, wtype, itype, otype,
+                                                      ctype, batch_size, hidden_size, sm_count,
+                                                      zero_centered_gamma, mode, stats, columnwise);
+    } catch (const std::exception&) {
+      plan.reset();
+    }
   } else if (NormStage == NVTE_Norm_Stage::Forward) {
     plan = std::make_unique<TeNormalizationPlan<ForwardKernelParams>>(
         NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
@@ -554,18 +555,40 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
   return normalizationPlanMap[key].get();
 }
 
-bool& _cudnn_norm_fwd_flag() {
-  static bool flag = transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN");
-  return flag;
+namespace {
+
+// The mode of NVTE_NORM_FWD_USE_CUDNN or NVTE_NORM_BWD_USE_CUDNN: unset (or empty) for the default
+// selection, 0 to disable cuDNN, any other number to force it.
+CudnnNormMode cudnn_norm_mode_from_env(const char* variable) {
+  const int value = transformer_engine::getenv<int>(variable, -1);
+  if (value < 0) return CudnnNormMode::kDefault;
+  return value == 0 ? CudnnNormMode::kDisabled : CudnnNormMode::kForced;
 }
 
-bool& _cudnn_norm_bwd_flag() {
-  static bool flag = transformer_engine::getenv<bool>("NVTE_NORM_BWD_USE_CUDNN");
-  return flag;
+std::atomic<CudnnNormMode>& cudnn_norm_fwd_mode_storage() {
+  static std::atomic<CudnnNormMode> mode{cudnn_norm_mode_from_env("NVTE_NORM_FWD_USE_CUDNN")};
+  return mode;
 }
 
-bool use_cudnn_norm_fwd() { return _cudnn_norm_fwd_flag(); }
-bool use_cudnn_norm_bwd() { return _cudnn_norm_bwd_flag(); }
+std::atomic<CudnnNormMode>& cudnn_norm_bwd_mode_storage() {
+  static std::atomic<CudnnNormMode> mode{cudnn_norm_mode_from_env("NVTE_NORM_BWD_USE_CUDNN")};
+  return mode;
+}
+
+}  // namespace
+
+CudnnNormMode cudnn_norm_fwd_mode() { return cudnn_norm_fwd_mode_storage().load(); }
+CudnnNormMode cudnn_norm_bwd_mode() { return cudnn_norm_bwd_mode_storage().load(); }
+
+bool te_norm_kernel_available(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, DType wtype, DType itype,
+                              DType otype) {
+  const auto key = get_key(NVTE_Norm_Backend::Te, norm, stage, wtype, itype, otype, DType::kFloat32,
+                           0, 0, false, false);
+  if (stage == NVTE_Norm_Stage::Forward) {
+    return TeNormalizationRegistry<ForwardKernelParams>::hasKernel(key);
+  }
+  return TeNormalizationRegistry<BackwardKernelParams>::hasKernel(key);
+}
 
 bool& _zero_centered_gamma_in_weight_dtype() {
   static bool flag = transformer_engine::getenv<bool>("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE");
@@ -574,23 +597,30 @@ bool& _zero_centered_gamma_in_weight_dtype() {
 
 bool& use_zero_centered_gamma_in_weight_dtype() { return _zero_centered_gamma_in_weight_dtype(); }
 
-bool use_cudnn_mxfp8_norm_output_in_input_dtype() {
-  static bool flag =
-      transformer_engine::getenv<bool>("NVTE_CUDNN_MXFP8_NORM_OUTPUT_IN_INPUT_DTYPE");
-  return flag;
-}
-
 }  //  namespace normalization
 }  // namespace transformer_engine
 
 void nvte_enable_cudnn_norm_fwd(bool enable) {
   NVTE_API_CALL(nvte_enable_cudnn_norm_fwd);
-  transformer_engine::normalization::_cudnn_norm_fwd_flag() = enable;
+  using transformer_engine::normalization::CudnnNormMode;
+  transformer_engine::normalization::cudnn_norm_fwd_mode_storage() =
+      enable ? CudnnNormMode::kForced : CudnnNormMode::kDisabled;
 }
 
 void nvte_enable_cudnn_norm_bwd(bool enable) {
   NVTE_API_CALL(nvte_enable_cudnn_norm_bwd);
-  transformer_engine::normalization::_cudnn_norm_bwd_flag() = enable;
+  using transformer_engine::normalization::CudnnNormMode;
+  transformer_engine::normalization::cudnn_norm_bwd_mode_storage() =
+      enable ? CudnnNormMode::kForced : CudnnNormMode::kDisabled;
+}
+
+void nvte_reset_cudnn_norm_selection() {
+  NVTE_API_CALL(nvte_reset_cudnn_norm_selection);
+  using transformer_engine::normalization::cudnn_norm_mode_from_env;
+  transformer_engine::normalization::cudnn_norm_fwd_mode_storage() =
+      cudnn_norm_mode_from_env("NVTE_NORM_FWD_USE_CUDNN");
+  transformer_engine::normalization::cudnn_norm_bwd_mode_storage() =
+      cudnn_norm_mode_from_env("NVTE_NORM_BWD_USE_CUDNN");
 }
 
 // Only for testing, not thread-safe

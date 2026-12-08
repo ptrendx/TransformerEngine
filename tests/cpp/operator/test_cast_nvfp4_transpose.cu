@@ -24,7 +24,7 @@
 #include <transformer_engine/cast.h>
 #include <transformer_engine/activation.h>
 #include <transformer_engine/hadamard_transform.h>
-#include "../test_common.h"
+#include "test_quantization_reference.h"
 #include "transformer_engine/transformer_engine.h"
 
 using namespace transformer_engine;
@@ -41,63 +41,16 @@ enum ActivationType {
     SReLU
 };
 
-double2 cvt_fp4x2_to_double2(fp4e2m1x2 fp4_pair) {
-    const __half2_raw raw_truncated_to_fp4e2m1_pair =
-        __nv_cvt_fp4x2_to_halfraw2(*reinterpret_cast<__nv_fp4x2_storage_t*>(&fp4_pair), __NV_E2M1);
-
-    const __half2 truncated_to_fp4e2m1_pair(raw_truncated_to_fp4e2m1_pair);
-    const double truncated_to_fp4e2m1_x = static_cast<double>(truncated_to_fp4e2m1_pair.x);
-    const double truncated_to_fp4e2m1_y = static_cast<double>(truncated_to_fp4e2m1_pair.y);
-    return {truncated_to_fp4e2m1_x, truncated_to_fp4e2m1_y};
-}
-
-template <typename InputType>
-std::vector<InputType> create_transpose(const InputType* const input, const size_t rows, size_t cols) {
-    std::vector<InputType> input_t(cols * rows);
-    for (size_t i = 0; i < rows; ++i) {
-        for (size_t j = 0; j < cols; ++j) {
-            const size_t idx = i * cols + j;
-            const size_t idx_t = j * rows + i;
-            input_t[idx_t] = input[idx];
-        }
-    }
-    return input_t;
-}
-
-template <typename ScaleType>
-constexpr float get_scale_max(int scale_max = 0) {
-  static_assert(std::is_same_v<ScaleType, fp8e4m3>
-#if CUDA_VERSION >= 13040
-                || std::is_same_v<ScaleType, fp8ue5m3>
-#endif
-                , "Unsupported NVFP4 scale type.");
-  if constexpr (std::is_same_v<ScaleType, fp8e4m3>) {
-    if (scale_max == 0) {
-      scale_max = 448;
-    }
-    return static_cast<float>(scale_max);
-  }
-#if CUDA_VERSION >= 13040
-  if constexpr (std::is_same_v<ScaleType, fp8ue5m3>) {
-    if (scale_max == 0) {
-      scale_max = 114688;
-    }
-    return static_cast<float>(scale_max);
-  }
-#endif
-  return 0.f;
-}
-
 // Compute the global encode scale factor for a given global amax.
 template <typename ScaleType>
 float compute_global_encode_scaling_factor_FP4(const float global_amax, const bool use_fast_math,
                                                const int scale_max = 0) {
-  const float fp8_max = get_scale_max<ScaleType>(scale_max);
+  const float fp8_max = reference_nvfp4_scale_max<ScaleType>(scale_max);
   constexpr float fp4_max = 6.0f;       // 6.0f;
   float global_encode_scale = fp8_max * fp4_max / global_amax;
   // If scale is infinity, return the max normalized value
   const float max_norm_clamp = (use_fast_math
-                                && fp8_max == get_scale_max<ScaleType>())
+                                && fp8_max == reference_nvfp4_scale_max<ScaleType>())
                                ? Numeric_Traits<bf16>::maxNorm
                                : Numeric_Traits<float>::maxNorm;
 
@@ -144,7 +97,7 @@ template <typename ScaleType>
 NVFP4FourOverSixQuantization<ScaleType> compute_4over6_quantization_scales(
     const float block_amax, const float global_encode_scale, const int scale_max) {
   constexpr float fp4_max = 6.0f;
-  const float fp8_max = get_scale_max<ScaleType>();
+  const float fp8_max = reference_nvfp4_scale_max<ScaleType>();
   constexpr float scale_expansion_factor = 1.5f;
   const float base_sf_high_precision = block_amax / fp4_max * global_encode_scale;
   const float sf_high_precision_map4 =
@@ -312,8 +265,6 @@ void quantize_nvfp4_1d(float (*OP)(const float),
 
                 fp4e2m1x2 casted_to_e2m1_pair(scaled_elt_pair);
                 output[idx_pair] = casted_to_e2m1_pair;
-
-                const double2 truncated_pair = cvt_fp4x2_to_double2(casted_to_e2m1_pair);
             }
         }
     }
@@ -518,7 +469,7 @@ void compute_ref(float (*OP)(const float),
                  const NVFP4FourOverSixCandidate four_over_six_candidate =
                      NVFP4FourOverSixCandidate::Map6)
 {
-    std::vector<InputType> input_t = create_transpose(input, rows, cols);
+    std::vector<InputType> input_t = reference_transpose(input, rows, cols);
     NVTE_CHECK(!(use_2d_quantization && row_scaled_nvfp4),
                "2D quantization and row-scaling are not supported together.");
 
@@ -610,8 +561,8 @@ void compare_nvfp4_tensors(const std::string& name,
     for (int i = 0; i < rows; ++i) {
         for (int j = 0; j < cols; j += 2) {
             const int idx = i * cols + j;
-            double2 test_data_pair = cvt_fp4x2_to_double2(*reinterpret_cast<const fp4e2m1x2*>(&test_data[idx/2]));
-            double2 ref_data_pair = cvt_fp4x2_to_double2(*reinterpret_cast<const fp4e2m1x2*>(&ref_data[idx/2]));
+            const auto test_data_pair = reference_decode_fp4_pair(reinterpret_cast<const uint8_t *>(test_data)[idx / 2]);
+            const auto ref_data_pair = reference_decode_fp4_pair(reinterpret_cast<const uint8_t *>(ref_data)[idx / 2]);
 
             for (int k = 0; k < 2; ++k) {
                 const double t = (k == 0 ? test_data_pair.x : test_data_pair.y);
@@ -673,8 +624,8 @@ void dump_nvfp4_tensor_data(const std::string& prefix,
         for (int i = 0; i < rows; ++i) {
             for (int j = 0; j < cols; j += 2) {
                 const int idx = i * cols + j;
-                double2 test_data_pair = cvt_fp4x2_to_double2(*reinterpret_cast<const fp4e2m1x2*>(&test_data[idx/2]));
-                double2 ref_data_pair = cvt_fp4x2_to_double2(*reinterpret_cast<const fp4e2m1x2*>(&ref_data[idx/2]));
+                const auto test_data_pair = reference_decode_fp4_pair(reinterpret_cast<const uint8_t *>(test_data)[idx / 2]);
+                const auto ref_data_pair = reference_decode_fp4_pair(reinterpret_cast<const uint8_t *>(ref_data)[idx / 2]);
 
                 for (int k = 0; k < 2; ++k) {
                     const double t = (k == 0 ? test_data_pair.x : test_data_pair.y);
@@ -905,7 +856,7 @@ void performTest(float (*OP)(const float),
 
     if (use_4over6 && row_scaled_nvfp4) {
         const float target_row_amax =
-            get_scale_max<ScaleType>(scale_max) * 6.0f * 8.0f;
+            reference_nvfp4_scale_max<ScaleType>(scale_max) * 6.0f * 8.0f;
         auto *input_vals = input.rowwise_cpu_dptr<InputType>();
         for (size_t row = 0; row < rows; ++row) {
             float row_amax = 0.0f;
@@ -957,7 +908,7 @@ void performTest(float (*OP)(const float),
     } else {
         // Golden value of amax chosen to make the 2nd-stage scaling mantissa zero and avoid rounding issues
         ref_amax.assign(
-            1, get_scale_max<ScaleType>(scale_max) * 6.0f * 8.0f);
+            1, reference_nvfp4_scale_max<ScaleType>(scale_max) * 6.0f * 8.0f);
 
         // Update tensor
         if (rowwise) {
@@ -1232,8 +1183,8 @@ inline size_t count_nvfp4_code_mismatches(const fp4e2m1* test_data, const fp4e2m
     for (int i = 0; i < rows; ++i) {
         for (int j = 0; j < cols; j += 2) {
             const int idx = i * cols + j;
-            const double2 t = cvt_fp4x2_to_double2(*reinterpret_cast<const fp4e2m1x2*>(&test_data[idx / 2]));
-            const double2 r = cvt_fp4x2_to_double2(*reinterpret_cast<const fp4e2m1x2*>(&ref_data[idx / 2]));
+            const auto t = reference_decode_fp4_pair(reinterpret_cast<const uint8_t *>(test_data)[idx / 2]);
+            const auto r = reference_decode_fp4_pair(reinterpret_cast<const uint8_t *>(ref_data)[idx / 2]);
             if (t.x != r.x) ++mismatches;
             if (t.y != r.y) ++mismatches;
         }
@@ -1284,7 +1235,7 @@ void performTestRowScaledTranspose(const std::vector<size_t>& shape) {
     // Reference (columnwise direction): trusted row-scaled 1D kernel on input^T.
     input.to_cpu();
     std::vector<InputType> input_t_host =
-        create_transpose(input.rowwise_cpu_dptr<InputType>(), rows, cols);
+        reference_transpose(input.rowwise_cpu_dptr<InputType>(), rows, cols);
     const std::vector<size_t> shape_t = {cols, rows};
     Tensor input_t("input_t", shape_t, itype);
     std::copy(input_t_host.begin(), input_t_host.end(), input_t.rowwise_cpu_dptr<InputType>());

@@ -4,22 +4,23 @@
  * See LICENSE for license information.
  ************************************************************************/
 
- #pragma once
+#pragma once
 
-#include <cmath>
-#include <cstring>
-#include <memory>
-#include <iomanip>
-#include <iostream>
-#include <random>
-
-#include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <cudnn.h>
-
 #include <transformer_engine/normalization.h>
 #include <transformer_engine/transformer_engine.h>
+
+#include <cmath>
+#include <limits>
+#include <map>
+#include <string>
+#include <type_traits>
+#include <vector>
+
 #include "../test_common.h"
+#include "util/system.h"
+
+extern "C" void nvte_set_cutedsl_backend(int enabled);
 
 namespace test {
 namespace {
@@ -34,79 +35,90 @@ std::map<NormType, std::string> normToString = {
   {NormType::RMSNorm, "RmsNorm"}
 };
 
+struct NormInputs {
+  NormInputs(NormType norm, size_t rows, size_t cols, DType input_type,
+             DType weight_type = DType::kNumTypes)
+      : input("input", std::vector<size_t>{rows, cols}, input_type),
+        gamma("gamma", std::vector<size_t>{cols},
+              weight_type == DType::kNumTypes ? input_type : weight_type) {
+    fillUniform(&input);
+    fillUniform(&gamma);
+    if (norm == NormType::LayerNorm) {
+      beta = Tensor("beta", std::vector<size_t>{cols}, gamma.dtype());
+      fillUniform(&beta);
+    }
+  }
+
+  Tensor input, gamma, beta;
+};
+
+struct NormStats {
+  NormStats(NormType norm, size_t rows, bool write = true) {
+    if (write) {
+      const std::vector<size_t> shape{rows};
+      if (norm == NormType::LayerNorm) {
+        mu = Tensor("mu", shape, DType::kFloat32);
+      }
+      rsigma = Tensor("rsigma", shape, DType::kFloat32);
+    }
+  }
+
+  Tensor mu, rsigma;
+};
+
+// Accumulate in double so sequential CPU reduction error does not dominate long rows.
 template <typename InputType>
 void compute_ref_stats(NormType norm_type,
                        const InputType *data, float *mu, float *rsigma,
                        const size_t N, const size_t H, const double epsilon){
-  using compute_t = float;
-  compute_t current, m;
   for (size_t i = 0; i < N; ++i) {
-    compute_t sum = 0;
-    for (size_t j = 0; j < H; ++j) {
-      sum += static_cast<compute_t>(data[i * H + j]);
-    }
+    double m = 0;
     if (norm_type == LayerNorm){
-      mu[i] = sum / H;
-      m = mu[i];
-    } else { m = 0;}
+      double sum = 0;
+      for (size_t j = 0; j < H; ++j) {
+        sum += static_cast<double>(static_cast<float>(data[i * H + j]));
+      }
+      m = sum / H;
+      mu[i] = static_cast<float>(m);
+    }
 
-    compute_t sum_sq = 0;
+    double sum_sq = 0;
     for (size_t j = 0; j < H; ++j) {
-      current = static_cast<compute_t>(data[i * H + j]);
+      const double current = static_cast<double>(static_cast<float>(data[i * H + j]));
       sum_sq += (current - m) * (current - m);
     }
-    rsigma[i] = rsqrtf((sum_sq / H) + epsilon);
+    rsigma[i] = static_cast<float>(1.0 / std::sqrt(sum_sq / H + epsilon));
   }
 }
 
-template <typename InputType>
-inline auto compute_gamma(InputType gamma, const bool zero_centered_gamma, const bool use_cudnn, const bool cudnn_zero_centered_gamma_in_weight_dtype) {
-
-  using compute_t = float;
-
-  // Zero-centered gamma in weight dtype is only supported in CuDNN backend currently
-  // Remove the use_cudnn check here when it is supported by both backends.
-  const bool zero_centered_gamma_in_weight_dtype = use_cudnn && cudnn_zero_centered_gamma_in_weight_dtype;
-
-  if constexpr (std::is_same_v<InputType, fp8e5m2> || std::is_same_v<InputType, fp8e4m3> ||
-                std::is_same_v<InputType, fp4e2m1>){
-    compute_t g = static_cast<compute_t>(gamma);
-    if (zero_centered_gamma) {
-      g += static_cast<compute_t>(1.f);
-    }
-    return g;
-  } else {
-    if (zero_centered_gamma_in_weight_dtype){
-      compute_t g = static_cast<compute_t>(0.f);
-      InputType gi = gamma;
-      if (zero_centered_gamma) {
-        gi = gi + static_cast<InputType>(1.f);
-      }
-      g = static_cast<compute_t>(gi);
-      return g;
-    } else {
-      compute_t g = static_cast<compute_t>(gamma);
-      if (zero_centered_gamma) {
-        g += static_cast<compute_t>(1.f);
-      }
-      return g;
+// Apply the zero-centered offset at the precision requested by the test.
+template <typename WeightType>
+inline float compute_gamma(WeightType gamma, const bool zero_centered_gamma,
+                           const bool gamma_in_weight_dtype) {
+  if constexpr (!std::is_same_v<WeightType, fp8e5m2> && !std::is_same_v<WeightType, fp8e4m3> &&
+                !std::is_same_v<WeightType, fp4e2m1>) {
+    if (zero_centered_gamma && gamma_in_weight_dtype) {
+      return static_cast<float>(static_cast<WeightType>(gamma + static_cast<WeightType>(1.f)));
     }
   }
+  const float g = static_cast<float>(gamma);
+  return zero_centered_gamma ? g + 1.f : g;
 }
 
-template <typename InputType, typename OutputType>
+template <typename InputType, typename WeightType, typename OutputType>
 void compute_ref_output(NormType norm_type,
-                        const InputType *data, const InputType *gamma, const InputType *beta,
+                        const InputType *data, const WeightType *gamma, const WeightType *beta,
                         OutputType* output,
                         const float *mu, const float *rsigma,
                         const size_t N, const size_t H,
-                        float *amax, float scale, const bool zero_centered_gamma, const bool use_cudnn, const bool cudnn_zero_centered_gamma_in_weight_dtype) {
+                        float *amax, float scale, const bool zero_centered_gamma,
+                        const bool gamma_in_weight_dtype) {
   using compute_t = float;
-  compute_t current_max = -1e100;
+  compute_t current_max = -std::numeric_limits<compute_t>::infinity();
   for (size_t i = 0; i < N; ++i) {
     for (size_t j = 0; j < H; ++j) {
       compute_t current = static_cast<compute_t>(data[i * H + j]);
-      compute_t g = compute_gamma(gamma[j], zero_centered_gamma, use_cudnn, cudnn_zero_centered_gamma_in_weight_dtype);
+      compute_t g = compute_gamma(gamma[j], zero_centered_gamma, gamma_in_weight_dtype);
 
       compute_t tmp;
       if (norm_type == LayerNorm) {
@@ -135,57 +147,163 @@ void compute_ref_output(NormType norm_type,
   }
 }
 
+// Exact cast comparisons need a known normalization backend and matching affine precision.
 
-template <typename InputType, typename OutputType>
-void compute_ref_backward(const NormType norm_type, const OutputType *output_grad,
-                          const OutputType *add, const InputType *data,
-                          const float *mu, const float *rsigma,
-                          const InputType *gamma,
-                          InputType *data_grad,
-                          InputType *gamma_grad, InputType *beta_grad,
-                          const size_t N, const size_t H,
-                          const bool zero_centered_gamma, const bool use_cudnn,
-                          const bool cudnn_zero_centered_gamma_in_weight_dtype) {
-  using compute_t = float;
-  std::vector<compute_t> dgamma(H, 0.f);
-  std::vector<compute_t> dbeta(H, 0.f);
+// The use of cuDNN that a test sets for its duration (nvte_enable_cudnn_norm_fwd and _bwd), or the
+// default selection of the library.
+enum class CudnnUse { kDefault, kDisabled, kForced };
 
-  for (size_t i = 0 ; i < N; ++i) {
-    // Reductions
-    auto local_mu = (norm_type == LayerNorm) ? mu[i] : 0.;
-    compute_t mdy = 0, mdyy = 0;
-    for (size_t j = 0; j < H; ++j) {
-      const compute_t x = static_cast<compute_t>(data[i * H + j]);
-      const compute_t y = (x - local_mu) * rsigma[i];
-      compute_t g = compute_gamma(gamma[j], zero_centered_gamma, use_cudnn, cudnn_zero_centered_gamma_in_weight_dtype);
-      const compute_t dz = static_cast<compute_t>(output_grad[i * H + j]);
-      const compute_t dy = g * dz;
-      dgamma[j] += y * dz;
-      if (norm_type == LayerNorm) {
-        dbeta[j] += dz;
-        mdy += dy;
-      }
-      mdyy += dy * y;
+class CudnnNormSelection {
+ public:
+  explicit CudnnNormSelection(const CudnnUse use) {
+    if (use != CudnnUse::kDefault) {
+      nvte_enable_cudnn_norm_fwd(use == CudnnUse::kForced);
+      nvte_enable_cudnn_norm_bwd(use == CudnnUse::kForced);
     }
-    mdy /= H;
-    mdyy /= H;
+  }
+  ~CudnnNormSelection() { nvte_reset_cudnn_norm_selection(); }
+  CudnnNormSelection(const CudnnNormSelection &) = delete;
+  CudnnNormSelection &operator=(const CudnnNormSelection &) = delete;
+};
 
-    // Input grads
-    for (size_t j = 0; j < H; ++j) {
-      const compute_t x = static_cast<compute_t>(data[i * H + j]);
-      const compute_t y = (x - local_mu) * rsigma[i];
-      compute_t g = compute_gamma(gamma[j], zero_centered_gamma, use_cudnn, cudnn_zero_centered_gamma_in_weight_dtype);
-      const compute_t dz = static_cast<compute_t>(output_grad[i * H + j]);
-      const compute_t dy = g * dz;
-      const compute_t a = static_cast<compute_t>(add[i * H + j]);
-      const compute_t dx = a + rsigma[i] * (dy - mdyy * y - mdy);
-      data_grad[i * H + j] = static_cast<InputType>(dx);
+class GammaInWeightDtype {
+ public:
+  explicit GammaInWeightDtype(bool enabled) {
+    nvte_enable_zero_centered_gamma_in_weight_dtype(enabled);
+  }
+  ~GammaInWeightDtype() { nvte_enable_zero_centered_gamma_in_weight_dtype(false); }
+  GammaInWeightDtype(const GammaInWeightDtype &) = delete;
+  GammaInWeightDtype &operator=(const GammaInWeightDtype &) = delete;
+};
+
+inline bool cutedsl_backend_enabled() {
+  return transformer_engine::getenv<bool>("NVTE_ENABLE_CUTEDSL_BACKEND", true);
+}
+
+inline bool cutedsl_runs_on_device() {
+  const int cc = getDeviceComputeCapability();
+  return cc == hopperComputeCapability || cc >= blackwellComputeCapability;
+}
+
+inline bool cutedsl_runs_fwd(const size_t cols) {
+  return cutedsl_backend_enabled() && cutedsl_runs_on_device() && cols % 8 == 0;
+}
+
+inline bool strict_cutedsl_diagnostics() {
+  return cutedsl_backend_enabled() && transformer_engine::getenv<std::string>(
+                                          "NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN") == "ERROR";
+}
+
+class DisableCuTeDSL {
+ public:
+  explicit DisableCuTeDSL(bool disable = true) : disabled_(disable) {
+    if (disabled_) {
+      nvte_set_cutedsl_backend(0);
+    }
+  }
+  ~DisableCuTeDSL() {
+    if (disabled_) {
+      nvte_set_cutedsl_backend(cutedsl_backend_enabled());
     }
   }
 
-  // Weight grads
-  for (size_t j = 0; j < H; ++j) gamma_grad[j] = static_cast<InputType>(dgamma[j]);
-  if (norm_type == LayerNorm) for (size_t j = 0; j < H; ++j) beta_grad[j] = static_cast<InputType>(dbeta[j]);
+ private:
+  const bool disabled_;
+};
+
+
+template <typename Call>
+size_t run_with_norm_workspace(Call call, cudaStream_t stream = nullptr) {
+  Tensor workspace;
+  call(workspace.data());
+  workspace = Tensor("workspace", workspace.rowwise_shape(), workspace.dtype());
+  if (stream != nullptr) {
+    // Tensor setup and workspace initialization use the default stream.
+    NVTE_CHECK_CUDA(cudaStreamSynchronize(nullptr));
+  }
+  call(workspace.data());
+  return workspace.rowwise_shape().data[0];
+}
+
+// RMSNorm ignores beta and mu. Empty mu and rsigma tensors (default-constructed) mean that the
+// statistics are not written.
+inline void run_norm_fwd(const NormType norm_type, Tensor &x, Tensor &gamma, Tensor &beta,
+                         const float epsilon, Tensor &z, Tensor &mu, Tensor &rsigma,
+                         const int sm_count, const bool zero_centered_gamma, cudaStream_t stream = nullptr) {
+  run_with_norm_workspace([&](NVTETensor workspace) {
+    if (norm_type == NormType::LayerNorm) {
+      nvte_layernorm_fwd(x.data(), gamma.data(), beta.data(), epsilon, z.data(), mu.data(),
+                         rsigma.data(), workspace, sm_count, zero_centered_gamma, stream);
+    } else {
+      nvte_rmsnorm_fwd(x.data(), gamma.data(), epsilon, z.data(), rsigma.data(), workspace,
+                       sm_count, zero_centered_gamma, stream);
+    }
+  }, stream);
+}
+
+// Return the workspace size so tests can distinguish fused and staged quantization.
+inline size_t run_norm_fwd_v2(const NormType norm_type, Tensor &x, Tensor &gamma, Tensor &beta,
+                              const float epsilon, Tensor &z, Tensor &mu, Tensor &rsigma,
+                              const int sm_count, const bool zero_centered_gamma,
+                              const NVTEQuantizationConfig quant_config) {
+  return run_with_norm_workspace([&](NVTETensor workspace) {
+    if (norm_type == NormType::LayerNorm) {
+      nvte_layernorm_fwd_v2(x.data(), gamma.data(), beta.data(), epsilon, z.data(), mu.data(),
+                            rsigma.data(), workspace, sm_count, zero_centered_gamma, quant_config,
+                            0);
+    } else {
+      nvte_rmsnorm_fwd_v2(x.data(), gamma.data(), epsilon, z.data(), rsigma.data(), workspace,
+                          sm_count, zero_centered_gamma, quant_config, 0);
+    }
+  });
+}
+
+// The statistics the references are computed from: those of the kernel if it wrote them, after
+// comparing them to CPU ones (compute_ref_stats), else the CPU ones.
+struct RefStats {
+  std::vector<float> cpu_mu, cpu_rsigma;
+  const float *mu = nullptr, *rsigma = nullptr;
+};
+
+template <typename InputType>
+RefStats reference_stats(NormType norm_type, Tensor &input, float epsilon) {
+  const size_t N = input.rowwise_shape().data[0], H = input.rowwise_shape().data[1];
+  RefStats s;
+  if (norm_type == NormType::LayerNorm) {
+    s.cpu_mu.resize(N);
+  }
+  s.cpu_rsigma.resize(N);
+  compute_ref_stats(norm_type, input.rowwise_cpu_dptr<InputType>(), s.cpu_mu.data(),
+                    s.cpu_rsigma.data(), N, H, epsilon);
+  s.mu = s.cpu_mu.data();
+  s.rsigma = s.cpu_rsigma.data();
+  return s;
+}
+
+inline void compare_stats(NormType norm_type, Tensor &mu, Tensor &rsigma, RefStats &s) {
+  const double atol = getTolerances(DType::kFloat32).first, rtol = 5e-5;
+  if (norm_type == NormType::LayerNorm) {
+    compareResults("mu", mu, s.cpu_mu.data(), true, atol, rtol);
+    s.mu = mu.rowwise_cpu_dptr<float>();
+  }
+  compareResults("rsigma", rsigma, s.cpu_rsigma.data(), true, atol, rtol);
+  s.rsigma = rsigma.rowwise_cpu_dptr<float>();
+}
+
+template <typename InputType>
+RefStats check_stats(NormType norm_type, Tensor &input, Tensor &mu, Tensor &rsigma, bool written,
+                     float epsilon) {
+  auto s = reference_stats<InputType>(norm_type, input, epsilon);
+  if (written) {
+    compare_stats(norm_type, mu, rsigma, s);
+  }
+  return s;
+}
+
+inline int sm_count() {
+  cudaDeviceProp prop;
+  cudaGetDeviceProperties(&prop, 0);
+  return prop.multiProcessorCount;
 }
 
 } // namespace

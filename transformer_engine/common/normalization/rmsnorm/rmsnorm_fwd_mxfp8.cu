@@ -8,9 +8,7 @@
  *  \brief RMSNorm forward fused with MXFP8 quantization.
  *
  *  Normalizes in FP32 and quantizes the FP32 result, row-wise and/or column-wise, with
- *  the scaling factors written in compact or GEMM-swizzled layout. The output is that of
- *  the MXFP8 quantizer applied to the FP32 normalized values, which is also what cuDNN's
- *  fused kernel produces; the two can differ only through the rounding of rsigma.
+ *  the scaling factors written in compact or GEMM-swizzled layout.
  *
  *  Two kernels: a pre-pass computes rsigma per row (one warp per row), then one CTA per
  *  32x128 tile normalizes the tile, quantizes it and writes its scaling factors. A tile

@@ -14,7 +14,6 @@ from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
     abs_max_x2_bf16,
-    exp2f_rcp,
     fabs_f32,
     bf16_pair_magnitude,
     bf16_mx_scale_reciprocal,
@@ -38,7 +37,6 @@ from transformer_engine.common.CuTeDSL.activations import (
     table_forward_2x,
 )
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
-    cvt_f32_to_fp8e8m0fnu,
     get_cvt_f32x2_to_fp8x2_func,
     mul_bf16x2x2_cvt_bf16x4_to_fp8x4,
 )
@@ -49,6 +47,7 @@ from .quantize_mxfp8_common import (
     activation_op,
     dactivation_op,
     derive_swizzled_scale_layout,
+    scale_from_amax_f32,
 )
 
 
@@ -590,13 +589,6 @@ def _quantize_colwise(
 
 
 @cute.jit
-def _scale_from_amax_f32(amax: Float32, MAX_NORM_RCP: cutlass.Constexpr[float]):
-    """The E8M0 scale of a block with this amax, and its FP32 reciprocal."""
-    biased = cvt_f32_to_fp8e8m0fnu(amax * Float32(MAX_NORM_RCP))
-    return biased, exp2f_rcp(biased)
-
-
-@cute.jit
 def _quantize_rowwise_f32_scaled(
     rX: cute.Tensor,
     gO_row_thread: cute.Tensor,
@@ -627,7 +619,7 @@ def _quantize_rowwise_f32_scaled(
         # The block's amax across the lanes that share it.
         for stage in cutlass.range_constexpr(THREADS_X_PER_MX_BLOCK.bit_length() - 1):
             amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, 1 << stage))
-        biased, reciprocal = _scale_from_amax_f32(amax, MAX_NORM_RCP)
+        biased, reciprocal = scale_from_amax_f32(amax, MAX_NORM_RCP)
         for pair in cutlass.range_constexpr(ELEMENTS_X_PER_THREAD // 2):
             rO_row_u16[pair] = cvt_x2(
                 Float32(rX[2 * pair + 1, row_idx]) * reciprocal,
@@ -709,7 +701,7 @@ def _quantize_colwise_f32_scaled(
         amax = Float32(float("nan"))
         for warp_row in cutlass.range_constexpr(CTA_THREADS_Y):
             amax = cute.arch.fmax(amax, sPartial[element, warp_row * CTA_THREADS_X + owner])
-        biased, reciprocal = _scale_from_amax_f32(amax, MAX_NORM_RCP)
+        biased, reciprocal = scale_from_amax_f32(amax, MAX_NORM_RCP)
         sScale[tidx] = biased
         sReciprocal[tidx] = reciprocal
     cute.arch.sync_threads()

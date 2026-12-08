@@ -15,73 +15,14 @@
 #include <gtest/gtest.h>
 
 #include <transformer_engine/cast.h>
-#include <transformer_engine/recipe.h>
+
+#include "test_quantization.h"
 #include "../test_common.h"
+#include "test_quantization_reference.h"
 
 using namespace transformer_engine;
 
 namespace {
-
-template <typename InputType, typename OutputType>
-void compute_ref(const InputType *data, OutputType *output_c,
-                 const size_t size,
-                 float *amax, float scale) {
-  using compute_t = float;
-  compute_t current_max = -1e100;
-  for (size_t i = 0; i < size; ++i) {
-      compute_t current = static_cast<compute_t>(data[i]);
-      current_max = fmaxf(current_max, fabsf(current));
-      output_c[i] = OutputType(scale * current);
-  }
-}
-
-
-template <typename InputType, typename OutputType>
-void compute_amax_scale_ref(const InputType *data,
-                 const size_t size,
-                 float *amax_ptr, float *scale_ptr, float* scale_inv_ptr,
-                 float max_fp8, float epsilon) {
-  using compute_t = float;
-  compute_t current_max = -1e100;
-  for (size_t i = 0; i < size; ++i) {
-    compute_t current = static_cast<compute_t>(data[i]);
-    current_max = fmaxf(current_max, fabsf(current));
-  }
-  *amax_ptr = current_max;
-
-  // compute scale from amax
-  float clamp_amax = current_max;
-  if (current_max <= epsilon){
-      clamp_amax = epsilon;
-  }
-
-  float scale = 1.f;
-  float scale_inv = 1.f;
-
-  if (isinf(clamp_amax) || clamp_amax == 0.f) {
-      *scale_ptr = scale;
-      *scale_inv_ptr = scale_inv;
-      return;
-  }
-
-  // use ieee_div in CPU
-  scale = max_fp8 / clamp_amax;
-
-  // The amax is too small that the scale becoming infinite in FP32. In other word,
-  // the scale is not representable in FP32.
-  if (isinf(scale)) {
-    scale = std::numeric_limits<float>::max();
-  }
-
-  if (isnan(scale)) {
-    scale = 1.f;
-  }
-
-  scale_inv = 1.0f / scale;
-
-  *scale_ptr = scale;
-  *scale_inv_ptr = scale_inv;
-}
 
 // current tensor scaling test
 template <typename InputType, typename OutputType>
@@ -117,29 +58,21 @@ void performTest(const std::vector<size_t>& shape) {
 
   fillUniform(&input);
 
-  // compute amax
-  float amax_to_check = 0.0f;
-  if (is_out_fp8){
-    nvte_compute_amax(input.data(), output_c.data(), 0);
-    QuantizationConfigWrapper config;
-    nvte_compute_scale_from_amax(output_c.data(), config, 0);
-
-    // avoid atomic amax update in cuda cast kernels because of current per-tensor scaling
-    amax_to_check = output_c.amax();
-    output_c.set_tensor_amax_nullptr();
-  }
-  nvte_quantize(input.data(), output_c.data(), 0);
-
-  float ref_amax;
-  float ref_scale = 1.0;
-  float ref_scale_inv;
-  if (is_out_fp8){
-    compute_amax_scale_ref<InputType, OutputType>(input.rowwise_cpu_dptr<InputType>(),
-                                     full_size, &ref_amax, &ref_scale, &ref_scale_inv, max_fp8, 0.0f);
+  if (is_out_fp8) {
+    quantize_fp8_current_scaling(input, output_c);
+  } else {
+    nvte_quantize(input.data(), output_c.data(), 0);
   }
 
-  compute_ref<InputType, OutputType>(input.rowwise_cpu_dptr<InputType>(), ref_output_c.get(),
-                                    full_size, nullptr, ref_scale);
+  const auto *data = input.rowwise_cpu_dptr<InputType>();
+  float ref_amax = 0.f;
+  float ref_scale = 1.f;
+  if (is_out_fp8) {
+    ref_amax = reference_amax(data, full_size, -std::numeric_limits<float>::infinity());
+    ref_scale = reference_fp8_scale(ref_amax, max_fp8);
+  }
+  const float ref_scale_inv = 1.f / ref_scale;
+  reference_scale_and_cast(data, ref_output_c.get(), full_size, ref_scale);
 
   cudaDeviceSynchronize();
 
@@ -147,7 +80,7 @@ void performTest(const std::vector<size_t>& shape) {
   ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
   if (is_out_fp8) {
     auto [atol_fp32, rtol_fp32] = getTolerances(DType::kFloat32);
-    compareResults("amax", amax_to_check, ref_amax, 0.0f, rtol_fp32);
+    compareResults("amax", output_c.amax(), ref_amax, 0.0f, rtol_fp32);
     compareResults("scale", output_c.scale(), ref_scale, 0.0f, rtol_fp32);
     compareResults("scale_inv", output_c.rowwise_scale_inv(), ref_scale_inv, 0.0f, rtol_fp32);
   }

@@ -19,101 +19,13 @@
 #include <transformer_engine/cast.h>
 #include <transformer_engine/activation.h>
 #include <transformer_engine/swizzle.h>
-#include "../test_common.h"
+#include "test_quantization_reference.h"
 #include "transformer_engine/transformer_engine.h"
 
 using namespace transformer_engine;
 using namespace test;
 
 namespace {
-
-template <typename InputType, typename OutputType>
-void dequantize_block(const InputType* input,
-                      OutputType* output,
-                      fp8e8m0* scales,
-                      const size_t scale_idx,
-                      const size_t i_min,
-                      const size_t i_max,
-                      const size_t j_min,
-                      const size_t j_max,
-                      const size_t cols)
-{
-    const fp8e8m0 biased_exponent = scales[scale_idx];
-    const float block_scale = exp2f(static_cast<float>(biased_exponent) - FP32_EXPONENT_BIAS);
-    const float elem_scale = block_scale;
-
-    // Dequantize elements in the block
-    for (size_t i = i_min; i < i_max; ++i) {
-        for (size_t j = j_min; j < j_max; ++j) {
-            const size_t idx = i * cols + j;
-            const float elt = static_cast<float>(input[idx]);
-            output[idx] = static_cast<OutputType>(elt * elem_scale);
-        }
-    }
-}
-
-template <typename InputType, typename OutputType>
-void compute_ref_x1(const InputType* input,
-                    OutputType* output,
-                    fp8e8m0* scales,
-                    const size_t rows,
-                    const size_t cols,
-                    const size_t block_size_Y,
-                    const size_t block_size_X,
-                    const size_t scales_stride)
-{
-    const size_t tile_size_Y = std::max(32lu, block_size_Y);
-    const size_t tile_size_X = std::max(64lu, block_size_X);
-    const size_t tiles_num_Y = (rows + tile_size_Y - 1) / tile_size_Y;
-    const size_t tiles_num_X = (cols + tile_size_X - 1) / tile_size_X;
-    const size_t blocks_per_tile_Y = tile_size_Y / block_size_Y;
-    const size_t blocks_per_tile_X = tile_size_X / block_size_X;
-
-    #pragma omp parallel for schedule(static) proc_bind(spread)
-    for (size_t t = 0; t < tiles_num_Y * tiles_num_X; ++t) {
-        const size_t tile_Y = t / tiles_num_X;
-        const size_t tile_X = t % tiles_num_X;
-        const size_t tile_offset_Y = tile_Y * tile_size_Y;
-        const size_t tile_offset_X = tile_X * tile_size_X;
-
-        for (size_t ii = 0; ii < blocks_per_tile_Y; ++ii) {
-            const size_t block_idx_Y = tile_Y * blocks_per_tile_Y + ii;
-            const size_t block_offset_Y = ii * block_size_Y;
-            const size_t i_min = tile_offset_Y + block_offset_Y;
-            if (i_min >= rows) continue;
-            const size_t i_max = std::min(i_min + block_size_Y, rows);
-
-            for (size_t jj = 0; jj < blocks_per_tile_X; ++jj) {
-                const size_t block_idx_X = tile_X * blocks_per_tile_X + jj;
-                const size_t block_offset_X = jj * block_size_X;
-                const size_t j_min = tile_offset_X + block_offset_X;
-                if (j_min >= cols) continue;
-                const size_t j_max = std::min(j_min + block_size_X, cols);
-
-                const size_t scale_idx = block_idx_Y * scales_stride + block_idx_X;
-                dequantize_block<InputType, OutputType>(
-                    input, output, scales, scale_idx, i_min, i_max, j_min, j_max, cols);
-            }
-        }
-    }
-}
-
-template <typename InputType, typename OutputType>
-void compute_ref_x2(const InputType* input,
-                    OutputType* output_rowwise,
-                    OutputType* output_colwise,
-                    fp8e8m0* scales_rowwise,
-                    fp8e8m0* scales_colwise,
-                    const size_t rows,
-                    const size_t cols,
-                    const size_t block_size_Y,
-                    const size_t block_size_X,
-                    const size_t scales_stride_rowwise,
-                    const size_t scales_stride_colwise)
-{
-    compute_ref_x1<InputType, OutputType>(input, output_rowwise, scales_rowwise, rows, cols, 1, block_size_X, scales_stride_rowwise);
-    compute_ref_x1<InputType, OutputType>(input, output_colwise, scales_colwise, rows, cols, block_size_Y, 1, scales_stride_colwise);
-}
 
 void generate_scales(fp8e8m0 * const scales_ref,
                      fp8e8m0 * const scales,
@@ -213,7 +125,6 @@ void performTest_x1(const size_t rows,
     const size_t blocks_num_colwise = blocks_Y_colwise * blocks_X_colwise;
 
     const size_t blocks_num = rowwise ? blocks_num_rowwise : blocks_num_colwise;
-    const size_t scales_stride = rowwise ? blocks_X_rowwise : blocks_X_colwise;
 
     Tensor input("input", std::vector<size_t>{ rows, cols }, itype, rowwise, colwise, NVTE_MXFP8_1D_SCALING);
 
@@ -236,14 +147,10 @@ void performTest_x1(const size_t rows,
                            ? input.rowwise_cpu_dptr<InputType>()
                            : input.columnwise_cpu_dptr<InputType>();
 
-    compute_ref_x1<InputType, OutputType>(data_ptr,
-                                          ref_output.get(),
-                                          scales.get(),
-                                          rows,
-                                          cols,
-                                          block_size_rows,
-                                          block_size_cols,
-                                          scales_stride);
+    const auto scale_shape = rowwise ? input.rowwise_scale_inv_shape()
+                                     : input.columnwise_scale_inv_shape();
+    reference_dequantize_mxfp8(data_ptr, ref_output.get(), scales.get(), rows, cols,
+                              block_size_rows, block_size_cols, scale_shape);
 
     auto [atol, rtol] = getTolerances(otype);
     compareResults("output", output, ref_output.get(), true, atol, rtol);
@@ -329,8 +236,6 @@ void performTest_x2(const size_t rows,
     const size_t blocks_X_colwise = round_up_to_nearest_multiple(unpadded_blocks_X_colwise,
                                                                  scale_tensor_alignment_X_colwise);
 
-    const size_t scales_stride_rowwise = blocks_X_rowwise;
-    const size_t scales_stride_colwise = blocks_X_colwise;
     const size_t blocks_num_rowwise = blocks_Y_rowwise * blocks_X_rowwise;
     const size_t blocks_num_colwise = blocks_Y_colwise * blocks_X_colwise;
 
@@ -353,17 +258,11 @@ void performTest_x2(const size_t rows,
     auto err = cudaGetLastError();
     ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
 
-    compute_ref_x2<InputType, OutputType>(input.rowwise_cpu_dptr<InputType>(),
-                                          ref_output_rowwise.get(),
-                                          ref_output_colwise.get(),
-                                          ref_scales_rowwise.get(),
-                                          ref_scales_colwise.get(),
-                                          rows,
-                                          cols,
-                                          block_size_rows,
-                                          block_size_cols,
-                                          scales_stride_rowwise,
-                                          scales_stride_colwise);
+    const auto *data = input.rowwise_cpu_dptr<InputType>();
+    reference_dequantize_mxfp8(data, ref_output_rowwise.get(), ref_scales_rowwise.get(),
+                              rows, cols, 1, block_size_cols, input.rowwise_scale_inv_shape());
+    reference_dequantize_mxfp8(data, ref_output_colwise.get(), ref_scales_colwise.get(),
+                              rows, cols, block_size_rows, 1, input.columnwise_scale_inv_shape());
 
     auto [atol, rtol] = getTolerances(otype);
     compareResults("output_rowwise", output, ref_output_rowwise.get(), true, atol, rtol);
@@ -402,7 +301,6 @@ void performTest_x1_swizzled(const size_t rows,
     const size_t blocks_num_colwise = blocks_Y_colwise * blocks_X_colwise;
 
     const size_t blocks_num = rowwise ? blocks_num_rowwise : blocks_num_colwise;
-    const size_t scales_stride = rowwise ? blocks_X_rowwise : blocks_X_colwise;
 
     Tensor input_compact_scales("input_compact_scales", std::vector<size_t>{ rows, cols }, itype,
                                 rowwise, colwise, NVTE_MXFP8_1D_SCALING);
@@ -443,14 +341,10 @@ void performTest_x1_swizzled(const size_t rows,
                           ? input_compact_scales.rowwise_cpu_dptr<InputType>()
                           : input_compact_scales.columnwise_cpu_dptr<InputType>();
 
-    compute_ref_x1<InputType, OutputType>(data_ptr,
-                                          ref_output.get(),
-                                          scales.get(),
-                                          rows,
-                                          cols,
-                                          block_size_rows,
-                                          block_size_cols,
-                                          scales_stride);
+    const auto scale_shape = rowwise ? input_compact_scales.rowwise_scale_inv_shape()
+                                     : input_compact_scales.columnwise_scale_inv_shape();
+    reference_dequantize_mxfp8(data_ptr, ref_output.get(), scales.get(), rows, cols,
+                              block_size_rows, block_size_cols, scale_shape);
 
     auto [atol, rtol] = getTolerances(otype);
     compareResults("output_swizzled", output, ref_output.get(), true, atol, rtol);

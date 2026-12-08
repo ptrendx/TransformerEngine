@@ -35,7 +35,8 @@ add_executable(test_operator
                test_act.cu
                test_scaled_activation.cu
                test_normalization.cu
-               test_normalization_mxfp8.cu
+               test_normalization_quant_config.cu
+               test_normalization_quantized.cu
                test_fused_moe_aux_loss.cpp
                test_memset.cu
                test_splits_to_offsets.cu

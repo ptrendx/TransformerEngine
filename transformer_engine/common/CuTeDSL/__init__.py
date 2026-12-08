@@ -24,6 +24,9 @@ from transformer_engine.common.CuTeDSL.cast.mxfp8.requantize_mxfp8 import (
     get_mxfp8_requantization_function,
 )
 
+from .normalization.norm_bwd import get_norm_bwd_function
+from .normalization.norm_fwd import get_norm_fwd_function_v2
+
 
 def register_cutedsl_backends():
     """Register all available CuTeDSL backends for on-demand compilation via TVM-FFI.
@@ -35,5 +38,7 @@ def register_cutedsl_backends():
         get_mxfp8_group_quantization_function,
         get_mxfp8_dequantization_function,
         get_mxfp8_requantization_function,
+        get_norm_fwd_function_v2,
+        get_norm_bwd_function,
     ):
         tvm_ffi.register_global_func(entrypoint.__name__, entrypoint, override=True)

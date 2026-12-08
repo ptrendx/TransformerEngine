@@ -22,7 +22,7 @@
 
 #include <transformer_engine/cast.h>
 #include <transformer_engine/swizzle.h>
-#include "../test_common.h"
+#include "test_quantization_reference.h"
 #include "transformer_engine/transformer_engine.h"
 
 using namespace transformer_engine;
@@ -31,14 +31,6 @@ using namespace test;
 #if FP4_TYPE_SUPPORTED
 
 namespace {
-
-float2 cvt_fp4x2_to_float2(fp4e2m1x2 fp4_pair) {
-    const __half2_raw raw =
-        __nv_cvt_fp4x2_to_halfraw2(
-            *reinterpret_cast<__nv_fp4x2_storage_t *>(&fp4_pair), __NV_E2M1);
-    const __half2 h2(raw);
-    return {static_cast<float>(h2.x), static_cast<float>(h2.y)};
-}
 
 template <typename OType, typename ScaleType>
 void compute_ref_dequantize_nvfp4(const uint8_t *packed_data,
@@ -52,7 +44,6 @@ void compute_ref_dequantize_nvfp4(const uint8_t *packed_data,
     const float factor_inv = 1.0f / (6.0f * scale_max);
     constexpr size_t BLOCK_SIZE = 16;
     const size_t Mread = cols / BLOCK_SIZE;
-    const size_t bytes_per_block = BLOCK_SIZE / 2;
 
     for (size_t row = 0; row < rows; ++row) {
         for (size_t block = 0; block < Mread; ++block) {
@@ -60,19 +51,9 @@ void compute_ref_dequantize_nvfp4(const uint8_t *packed_data,
             const float final_scale =
                 static_cast<float>(scale) * (amax.size() == 1 ? amax[0] : amax[row]) * factor_inv;
 
-            for (size_t pair_idx = 0; pair_idx < bytes_per_block; ++pair_idx) {
-                const size_t byte_idx =
-                    (row * Mread + block) * bytes_per_block + pair_idx;
-                fp4e2m1x2 fp4_pair;
-                std::memcpy(&fp4_pair, &packed_data[byte_idx], 1);
-                const float2 values = cvt_fp4x2_to_float2(fp4_pair);
-
-                const size_t col0 = block * BLOCK_SIZE + pair_idx * 2;
-                output[row * cols + col0] =
-                    static_cast<OType>(values.x * final_scale);
-                output[row * cols + col0 + 1] =
-                    static_cast<OType>(values.y * final_scale);
-            }
+            const size_t start = row * cols + block * BLOCK_SIZE;
+            reference_dequantize_nvfp4_block(packed_data, start, BLOCK_SIZE, final_scale,
+                                             output + start);
         }
     }
 }
@@ -81,35 +62,7 @@ template <typename OutputType>
 float compute_amax(test::Tensor &t, size_t rows, size_t cols) {
     t.to_cpu();
     const auto *data = t.rowwise_cpu_dptr<OutputType>();
-    float amax = 0.0f;
-    for (size_t i = 0; i < rows * cols; ++i) {
-        amax = std::max(amax, std::abs(static_cast<float>(data[i])));
-    }
-    return amax;
-}
-
-template <typename ScaleType>
-constexpr float get_scale_max(int scale_max = 0) {
-  static_assert(std::is_same_v<ScaleType, fp8e4m3>
-#if CUDA_VERSION >= 13040
-                || std::is_same_v<ScaleType, fp8ue5m3>
-#endif
-                , "Unsupported NVFP4 scale type.");
-  if constexpr (std::is_same_v<ScaleType, fp8e4m3>) {
-    if (scale_max == 0) {
-      scale_max = 448;
-    }
-    return static_cast<float>(scale_max);
-  }
-#if CUDA_VERSION >= 13040
-  if constexpr (std::is_same_v<ScaleType, fp8ue5m3>) {
-    if (scale_max == 0) {
-      scale_max = 114688;
-    }
-    return static_cast<float>(scale_max);
-  }
-#endif
-  return 0.f;
+    return reference_amax(data, rows * cols);
 }
 
 struct NVFP4DequantizeTestConfig {
@@ -186,7 +139,7 @@ void performTest_dequantize_nvfp4(const size_t rows, const size_t cols,
       std::make_unique<OutputType[]>(rows * cols);
     compute_ref_dequantize_nvfp4<OutputType, ScaleType>(
       fp4_data, scales, amax_vals, ref_output.get(),
-      rows, cols, scale_stride, get_scale_max<ScaleType>(scale_max));
+      rows, cols, scale_stride, reference_nvfp4_scale_max<ScaleType>(scale_max));
 
     // Compare results from TE and reference impls
     auto [atol, rtol] = getTolerances(otype);

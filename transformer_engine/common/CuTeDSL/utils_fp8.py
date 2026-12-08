@@ -15,6 +15,8 @@ from cutlass import Float32, Int64, Int32, Uint16, Uint32
 from cutlass import Float8E5M2, Float8E8M0FNU, Float8E4M3FN
 from cutlass.cutlass_dsl import BaseDSL
 
+from .utils import f32x2_ptx
+
 logger = logging.getLogger("transformer_engine.cutedsl.utils_fp8")
 
 
@@ -90,9 +92,9 @@ def _build_mul_f32x2_cvt_f32x4_to_fp8x4(fp8_dtype, relu: bool = False) -> Callab
         ".reg.b16 vo0; .reg.b16 vo1;\n\t"
         "mov.b64 vp0, {{$r0}, {$r1}};\n\t"
         "mov.b64 vp2, {{$r2}, {$r3}};\n\t"
-        "mul.f32x2 vp1, vp0, {$r4};\n\t"
-        "mul.f32x2 vp3, vp2, {$r4};\n\t"
-        "mov.b64 {vs0, vs1}, vp1;\n\t"
+        + f32x2_ptx("mul", "vp1", ["vp0", "{$r4}"])
+        + f32x2_ptx("mul", "vp3", ["vp2", "{$r4}"])
+        + "mov.b64 {vs0, vs1}, vp1;\n\t"
         "mov.b64 {vs2, vs3}, vp3;\n\t"
         # cvt d, a, b => d[15:8]=fp8(a), d[7:0]=fp8(b); feed (hi, lo) so the low
         # byte holds the earlier element.
@@ -140,9 +142,9 @@ def _build_mul_f32x4_cvt_f32x4_to_fp8x4(fp8_dtype, relu: bool = False) -> Callab
         "mov.b64 va1, {{$r2}, {$r3}};\n\t"
         "mov.b64 vb0, {{$r4}, {$r5}};\n\t"
         "mov.b64 vb1, {{$r6}, {$r7}};\n\t"
-        "fma.rn.f32x2 vr0, va0, vb0, zeros;\n\t"
-        "fma.rn.f32x2 vr1, va1, vb1, zeros;\n\t"
-        "mov.b64 {vs0, vs1}, vr0;\n\t"
+        + f32x2_ptx("fma.rn", "vr0", ["va0", "vb0", "zeros"])
+        + f32x2_ptx("fma.rn", "vr1", ["va1", "vb1", "zeros"])
+        + "mov.b64 {vs0, vs1}, vr0;\n\t"
         "mov.b64 {vs2, vs3}, vr1;\n\t"
         # cvt d, a, b => d[15:8]=fp8(a), d[7:0]=fp8(b); feed (hi, lo) so the low
         # byte holds the earlier element.
@@ -263,9 +265,9 @@ def _build_mul_f32x2_cvt_packed16x4_to_fp8x4(
         f"{widen}"
         "mov.b64 vp0, {v1, v2};\n\t"
         "mov.b64 vq0, {v3, v4};\n\t"
-        "mul.f32x2 vp1, vp0, {$r2};\n\t"
-        "mul.f32x2 vq1, vq0, {$r2};\n\t"
-        "mov.b64 {v2, v1}, vp1;\n\t"
+        + f32x2_ptx("mul", "vp1", ["vp0", "{$r2}"])
+        + f32x2_ptx("mul", "vq1", ["vq0", "{$r2}"])
+        + "mov.b64 {v2, v1}, vp1;\n\t"
         "mov.b64 {v4, v3}, vq1;\n\t"
         # cvt d, a, b => d[15:8]=fp8(a), d[7:0]=fp8(b); feed (hi, lo) so the
         # low byte holds the earlier element.

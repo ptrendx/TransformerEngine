@@ -18,7 +18,9 @@ import tvm_ffi
 from transformer_engine.common.CuTeDSL.utils import (
     str_to_cutlass_dtype,
     device_compute_capability,
+    exp2f_rcp,
 )
+from transformer_engine.common.CuTeDSL.utils_fp8 import cvt_f32_to_fp8e8m0fnu
 from transformer_engine.common.CuTeDSL.activations import (
     act_relu,
     act_gelu,
@@ -100,6 +102,13 @@ def dactivation_op(activation: str, activation_table: str):
     if activation_table == "none":
         return dop
     return derivative_table_spec(dop, activation, activation_table)
+
+
+@cute.jit
+def scale_from_amax_f32(amax: Float32, MAX_NORM_RCP: cutlass.Constexpr[float]):
+    """The E8M0 scale of a block with this amax, and its FP32 reciprocal."""
+    biased = cvt_f32_to_fp8e8m0fnu(amax * Float32(MAX_NORM_RCP))
+    return biased, exp2f_rcp(biased)
 
 
 @cute.jit

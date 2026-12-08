@@ -17,7 +17,7 @@
 #include <vector>
 
 #include <transformer_engine/activation.h>
-#include "../test_common.h"
+#include "test_quantization_reference.h"
 #include "transformer_engine/transformer_engine.h"
 
 using namespace transformer_engine;
@@ -41,23 +41,6 @@ struct ClampSpec {
     float alpha = 0.0f;
     float glu_linear_offset = 0.0f;
 };
-
-// Host mirror of mxfp8::swizzle::gemm_swizzled_scale_idx. The FC2 wgrad GEMM reads this
-// operand transposed, so its scale matrix is the [cols, rows/32] transpose of the compact
-// one, tiled 128x4:
-// https://docs.nvidia.com/cuda/cublas/#d-block-scaling-factors-layout
-size_t gemm_swizzled_scale_idx(const size_t i, const size_t j, const size_t num_tiles_X) {
-    constexpr size_t TILE_DIM_X = 4;
-    constexpr size_t TILE_DIM_Y = 128;
-    constexpr size_t TILE_SIZE = TILE_DIM_X * TILE_DIM_Y;
-    const size_t tile_idx_X = j / TILE_DIM_X;
-    const size_t tile_idx_Y = i / TILE_DIM_Y;
-    const size_t idx_in_tile_X = j % TILE_DIM_X;
-    const size_t idx_in_tile_Y = i % TILE_DIM_Y;
-    size_t idx = (tile_idx_Y * num_tiles_X + tile_idx_X) * TILE_SIZE;
-    idx += (idx_in_tile_Y % 32) * 16 + (idx_in_tile_Y / 32) * 4 + idx_in_tile_X;
-    return idx;
-}
 
 /**
  * Reference for a single expert: (silu(act) * gate) * prob, then columnwise MXFP8.
@@ -119,7 +102,7 @@ void compute_ref(const InputType* input,
                 const fp8e8m0 biased_exponent =
                     float_to_e8m0(block_amax * Quantized_Limits<OutputType>::max_reciprocal());
                 const size_t scale_idx = with_gemm_swizzled_scales
-                                         ? gemm_swizzled_scale_idx(j, block_Y, swizzled_tiles_X)
+                                         ? reference_swizzled_scale_index(j, block_Y, swizzled_tiles_X)
                                          : block_Y * scales_stride + j;
                 scales[scale_idx] = biased_exponent;
 

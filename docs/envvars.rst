@@ -444,18 +444,26 @@ Torch Compilation and Fusion
    :Default: ``1``
    :Description: Enable fusion of bias and dropout operations. When set to ``0``, bias and dropout are computed separately.
 
-LayerNorm/RMSNorm SM Margins
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+LayerNorm/RMSNorm specific
+^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-.. envvar:: NVTE_CUDNN_MXFP8_NORM_OUTPUT_IN_INPUT_DTYPE
+.. envvar:: NVTE_NORM_FWD_USE_CUDNN
 
-   :Type: ``int`` (0 or 1)
-   :Default: ``0``
-   :Description: With cuDNN 9.25.0 or later, use the normalization input datatype for the virtual
-                 LayerNorm/RMSNorm output consumed by cuDNN MXFP8 block-scale quantization. This
-                 enables cuDNN's fused MXFP8 normalization engine, which requires matching FP16 or
-                 BF16 input and normalization-output datatypes. When set to ``0``, or with an
-                 earlier cuDNN version, the virtual normalization output uses FP32.
+   :Type: ``int`` (0 or 1), or unset
+   :Default: unset
+   :Description: Use of cuDNN for the LayerNorm/RMSNorm forward pass. Unset: the backend of each
+                 call (cuDNN, the CuTeDSL kernels if :envvar:`NVTE_ENABLE_CUTEDSL_BACKEND` is
+                 ``1``, or the Transformer Engine CUDA kernels) is chosen automatically.
+                 Set to ``1`` to prefer cuDNN when supported. Set to ``0`` to disable cuDNN
+                 except as a fallback for MXFP8 output.
+
+.. envvar:: NVTE_NORM_BWD_USE_CUDNN
+
+   :Type: ``int`` (0 or 1), or unset
+   :Default: unset
+   :Description: Use of cuDNN for the LayerNorm/RMSNorm backward pass (including RMSNorm backward
+                 with the fused residual gradient). Leave unset for automatic backend selection.
+                 Set to ``1`` to prefer cuDNN when supported or ``0`` to disable it.
 
 .. envvar:: NVTE_FWD_LAYERNORM_SM_MARGIN
 
