@@ -27,7 +27,7 @@ from .misc import (
     te_dtype_to_jax_dtype,
     NamedSharding,
 )
-from .quantization import quantize, AmaxScope
+from .quantization import quantize, AmaxScope, _quantize_uses_native
 from ..sharding import (
     _mesh_resource_snapshot,
     all_reduce_max_along_all_axes_except_PP,
@@ -70,6 +70,19 @@ def is_norm_fwd_cudnn_enabled(scaling_mode: ScalingMode) -> bool:
     return (
         int(os.getenv("NVTE_NORM_FWD_USE_CUDNN", "0")) == 1
         or scaling_mode == ScalingMode.MXFP8_1D_SCALING
+    )
+
+
+def _unpad_scale_inv(scale_inv, unpadded_shape):
+    """Extract logical scale rows and columns from the padded TE buffer.
+
+    Already unpadded scales include the single delayed scale and the empty unscaled placeholder.
+    """
+    if tuple(scale_inv.shape) == tuple(unpadded_shape):
+        return scale_inv
+    rows = reduce(operator.mul, unpadded_shape[:-1], 1)
+    return scale_inv.reshape(-1, scale_inv.shape[-1])[:rows, : unpadded_shape[-1]].reshape(
+        unpadded_shape
     )
 
 
@@ -121,13 +134,7 @@ class NormFwdPrimitive(BasePrimitive):
         """
         del mesh_resource
         del amax_scope, transpose_batch_sequence
-        assert not output_amax_when_no_scaling or (
-            scaling_mode == ScalingMode.NO_SCALING.value
-            and not is_norm_fwd_cudnn_enabled(scaling_mode)
-        ), (
-            f"scaling_mode = {scaling_mode},"
-            f" use_cudnn_norm_fwd={is_norm_fwd_cudnn_enabled(scaling_mode)}"
-        )
+        assert not output_amax_when_no_scaling or scaling_mode == ScalingMode.NO_SCALING.value
         x_dtype = dtypes.canonicalize_dtype(x_aval.dtype)
 
         assert x_dtype in [
@@ -186,22 +193,28 @@ class NormFwdPrimitive(BasePrimitive):
             shape=colwise_scale_inv_shape, dtype=scale_dtype
         )
 
-        (wkspace_info,) = transformer_engine_jax.get_norm_fwd_workspace_sizes(
-            x_aval.size // gamma_aval.size,  # batch size
-            gamma_aval.size,  # hidden size
-            jax_dtype_to_te_dtype(x_aval.dtype),  # itype
-            jax_dtype_to_te_dtype(gamma_aval.dtype),  # wtype
-            jax_dtype_to_te_dtype(out_dtype),
-            norm_type,
-            scaling_mode,
-            zero_centered_gamma,
-            epsilon,
-            get_forward_sm_margin(),
-            True,  # is_training
-        )
-        wkspace_aval = jax.core.ShapedArray(
-            shape=wkspace_info[0], dtype=te_dtype_to_jax_dtype(wkspace_info[1])
-        )
+        wkspace_aval = None
+        if not is_outer:
+            (wkspace_info,) = transformer_engine_jax.get_norm_fwd_workspace_sizes(
+                x_aval.size // gamma_aval.size,  # batch size
+                gamma_aval.size,  # hidden size
+                jax_dtype_to_te_dtype(x_aval.dtype),
+                jax_dtype_to_te_dtype(gamma_aval.dtype),
+                jax_dtype_to_te_dtype(out_dtype),
+                norm_type,
+                scaling_mode,
+                zero_centered_gamma,
+                epsilon,
+                get_forward_sm_margin(),
+                quantize_layout.value,
+                jax_dtype_to_te_dtype(scale_dtype),
+                rowwise_scale_inv_shape,
+                colwise_scale_inv_shape,
+                output_amax_when_no_scaling,
+            )
+            wkspace_aval = jax.core.ShapedArray(
+                shape=wkspace_info[0], dtype=te_dtype_to_jax_dtype(wkspace_info[1])
+            )
 
         return (
             out_aval,
@@ -377,13 +390,9 @@ class NormFwdPrimitive(BasePrimitive):
             scaling_mode
         ).get_scale_shape_2x(x.shape, is_padded=False)
         # slice out padding for mxfp8, noop for DelayedScaling
-        scale_inv = scale_inv.flatten()[: reduce(operator.mul, rowwise_scale_inv_shape, 1)].reshape(
-            rowwise_scale_inv_shape
-        )
+        scale_inv = _unpad_scale_inv(scale_inv, rowwise_scale_inv_shape)
         if quantize_layout.has_colwise:
-            colwise_scale_inv = colwise_scale_inv.flatten()[
-                : reduce(operator.mul, colwise_scale_inv_shape, 1)
-            ].reshape(colwise_scale_inv_shape)
+            colwise_scale_inv = _unpad_scale_inv(colwise_scale_inv, colwise_scale_inv_shape)
         return (
             out,
             colwise_out,
@@ -753,13 +762,8 @@ class NormBwdPrimitive(BasePrimitive):
         bwd inner primitive abstract
         """
         del mesh_resource
-        w_dtype = dtypes.canonicalize_dtype(gamma_aval.dtype)
         rsigma_dtype = dtypes.canonicalize_dtype(rsigma_aval.dtype)
 
-        assert dtypes.canonicalize_dtype(dz_aval.dtype) == w_dtype, (
-            f"Expected dz_aval.dtype={w_dtype} (matching gamma dtype), but got"
-            f" dz_aval.dtype={dtypes.canonicalize_dtype(dz_aval.dtype)}"
-        )
         assert dz_aval.shape == x_aval.shape, (
             f"Expected dz_aval.shape == x_aval.shape, but got dz_aval.shape={dz_aval.shape},"
             f" x_aval.shape={x_aval.shape}"
@@ -777,7 +781,7 @@ class NormBwdPrimitive(BasePrimitive):
                 f" rsigma_dtype={rsigma_dtype}"
             )
 
-        dx_aval = dz_aval
+        dx_aval = x_aval
         dgamma_aval = dbeta_aval = gamma_aval
         if norm_type != NVTE_Norm_Type.LayerNorm:
             dbeta_aval = dbeta_aval.update(shape=(1,))
@@ -787,6 +791,7 @@ class NormBwdPrimitive(BasePrimitive):
             gamma_aval.size,  # hidden size
             jax_dtype_to_te_dtype(x_aval.dtype),  # input te_dtype
             jax_dtype_to_te_dtype(gamma_aval.dtype),  # weight te_dtype
+            jax_dtype_to_te_dtype(dz_aval.dtype),
             norm_type,
             zero_centered_gamma,
             get_backward_sm_margin(),
@@ -987,10 +992,22 @@ class NormBwdPrimitive(BasePrimitive):
 register_primitive(NormBwdPrimitive)
 
 
-def _jax_layernorm(x, gamma, beta, zero_centered_gamma, epsilon, quantizer=None):
+def _norm_quantization_input_dtype(dtype, quantizer):
+    """Storage dtype of a normalized tensor consumed by a separate quantizer."""
+    # The RHT kernels require BF16 operands.
+    return jnp.bfloat16 if dtype == jnp.float32 or getattr(quantizer, "use_rht", False) else dtype
+
+
+def _preserve_norm_storage(output):
+    """Keep XLA from bypassing the stored dtype when fusing native norm and quantization."""
+    return jax.lax.optimization_barrier(output)
+
+
+def _jax_layernorm(x, gamma, beta, zero_centered_gamma, epsilon, quantizer=None, out_dtype=None):
     """
     JAX native layernorm implementation
     """
+    out_dtype = x.dtype if out_dtype is None else out_dtype
     x_ = jnp.asarray(x, jnp.float32)
     if not is_norm_zero_centered_gamma_in_weight_dtype(
         quantizer.scaling_mode if quantizer else ScalingMode.NO_SCALING
@@ -1005,20 +1022,20 @@ def _jax_layernorm(x, gamma, beta, zero_centered_gamma, epsilon, quantizer=None)
     output = normed_input * gamma + beta
 
     if quantizer:
-        if quantizer.scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING:
-            output = output.astype(x.dtype)
-        ln_out = quantizer.quantize(output, dq_dtype=x.dtype)
+        output = output.astype(_norm_quantization_input_dtype(x.dtype, quantizer))
+        ln_out = quantizer.quantize(_preserve_norm_storage(output), dq_dtype=out_dtype)
     else:
-        ln_out = jnp.asarray(output).astype(x.dtype)
+        ln_out = jnp.asarray(output).astype(out_dtype)
         ln_out = NoScaleTensor(data=ln_out, amax=None)
 
     return ln_out, jnp.squeeze(mean, axis=-1), jnp.squeeze(rsigma, axis=-1)
 
 
-def _jax_rmsnorm(x, gamma, zero_centered_gamma, epsilon, quantizer=None):
+def _jax_rmsnorm(x, gamma, zero_centered_gamma, epsilon, quantizer=None, out_dtype=None):
     """
     JAX native rmsnorm implementation
     """
+    out_dtype = x.dtype if out_dtype is None else out_dtype
     x_ = jnp.asarray(x, jnp.float32)
     if not is_norm_zero_centered_gamma_in_weight_dtype(
         quantizer.scaling_mode if quantizer else ScalingMode.NO_SCALING
@@ -1032,11 +1049,10 @@ def _jax_rmsnorm(x, gamma, zero_centered_gamma, epsilon, quantizer=None):
     output = normed_input * gamma
 
     if quantizer:
-        if quantizer.scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING:
-            output = output.astype(x.dtype)
-        ln_out = quantizer.quantize(output, dq_dtype=x.dtype)
+        output = output.astype(_norm_quantization_input_dtype(x.dtype, quantizer))
+        ln_out = quantizer.quantize(_preserve_norm_storage(output), dq_dtype=out_dtype)
     else:
-        ln_out = jnp.asarray(output).astype(x.dtype)
+        ln_out = jnp.asarray(output).astype(out_dtype)
         ln_out = NoScaleTensor(data=ln_out, amax=None)
 
     return ln_out, jnp.squeeze(rsigma, axis=-1)
@@ -1052,6 +1068,7 @@ def layernorm_fwd(
     amax_scope: AmaxScope = AmaxScope.LOCAL,
     transpose_batch_sequence: bool = False,
     output_amax_when_no_scaling: bool = False,
+    out_dtype=None,
     mesh_resource=None,
 ) -> tuple[Union[jnp.ndarray, ScaledTensor], jnp.ndarray, jnp.ndarray]:
     """Layer normalization forward pass with optional quantization.
@@ -1078,13 +1095,22 @@ def layernorm_fwd(
         - Mean of the input tensor. Shape: (..., 1)
         - Reciprocal of the standard deviation of the input tensor. Shape: (..., 1)
     """
+    out_dtype = dtypes.canonicalize_dtype(x.dtype if out_dtype is None else out_dtype)
     if not NormFwdPrimitive.enabled():
-        output, mu, rsigma = _jax_layernorm(x, gamma, beta, zero_centered_gamma, epsilon)
+        norm_dtype = (
+            out_dtype if quantizer is None else _norm_quantization_input_dtype(x.dtype, quantizer)
+        )
+        output, mu, rsigma = _jax_layernorm(
+            x, gamma, beta, zero_centered_gamma, epsilon, out_dtype=norm_dtype
+        )
         if quantizer is not None:
+            if _quantize_uses_native(quantizer):
+                output = _preserve_norm_storage(output)
             output = quantize(
                 output,
                 quantizer,
                 flatten_axis=-1,
+                dq_dtype=out_dtype,
                 amax_scope=amax_scope,
                 transpose_batch_sequence=transpose_batch_sequence,
                 mesh_resource=mesh_resource,
@@ -1093,7 +1119,7 @@ def layernorm_fwd(
 
     # TE/common does not support normalization with colwise only quantization yet
     if quantizer is not None and quantizer.q_layout.is_colwise_only:
-        return _jax_layernorm(x, gamma, beta, zero_centered_gamma, epsilon, quantizer)
+        return _jax_layernorm(x, gamma, beta, zero_centered_gamma, epsilon, quantizer, out_dtype)
 
     scale = (
         quantizer.scale
@@ -1111,7 +1137,7 @@ def layernorm_fwd(
             norm_type=NVTE_Norm_Type.LayerNorm,
             zero_centered_gamma=zero_centered_gamma,
             epsilon=epsilon,
-            out_dtype=x.dtype,
+            out_dtype=out_dtype,
             scaling_mode=ScalingMode.NO_SCALING.value,
             quantize_layout=QuantizeLayout.ROWWISE,
             scale_dtype=jnp.float32,
@@ -1121,19 +1147,14 @@ def layernorm_fwd(
             is_outer=True,
             mesh_resource=_mesh_resource_snapshot(mesh_resource),
         )
-        # cuDNN does not support amax output for non quantized output
-        updated_amax = (
-            updated_amax
-            if output_amax_when_no_scaling and not is_norm_fwd_cudnn_enabled(ScalingMode.NO_SCALING)
-            else None
-        )
+        updated_amax = updated_amax if output_amax_when_no_scaling else None
         return NoScaleTensor(data=output, amax=updated_amax), mu, rsigma
 
     if (
         quantizer.scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING
         or quantizer.scaling_mode.is_nvfp4_scaling
     ):
-        # Current scaling does not support fused operations. Perform norm in higher precision then quantize after.
+        # This path uses a separate quantizer for amax reductions and recipe options.
         out, mu, rsigma = layernorm_fwd(
             x=x,
             gamma=gamma,
@@ -1144,11 +1165,13 @@ def layernorm_fwd(
             amax_scope=amax_scope,
             transpose_batch_sequence=transpose_batch_sequence,
             output_amax_when_no_scaling=True,
+            out_dtype=_norm_quantization_input_dtype(x.dtype, quantizer),
             mesh_resource=mesh_resource,
         )
         out = quantize(
             out,
             quantizer=quantizer,
+            dq_dtype=out_dtype,
             amax_scope=amax_scope,
             transpose_batch_sequence=transpose_batch_sequence,
             mesh_resource=mesh_resource,
@@ -1215,7 +1238,7 @@ def layernorm_fwd(
         colwise_data=colwise_casted_output,
         colwise_scale_inv=colwise_scale_inv,
         scaling_mode=quantizer.scaling_mode,
-        dq_dtype=x.dtype,
+        dq_dtype=out_dtype,
         q_layout=quantizer.q_layout,
         data_layout=quantizer.get_data_layout(),
     )
@@ -1263,7 +1286,12 @@ def layernorm_bwd(
     """
     if not NormBwdPrimitive.enabled():
         _, vjp_func = jax.vjp(
-            partial(_jax_layernorm, zero_centered_gamma=zero_centered_gamma, epsilon=epsilon),
+            partial(
+                _jax_layernorm,
+                zero_centered_gamma=zero_centered_gamma,
+                epsilon=epsilon,
+                out_dtype=dz.dtype,
+            ),
             x,
             gamma,
             beta,
@@ -1292,6 +1320,7 @@ def rmsnorm_fwd(
     amax_scope: AmaxScope = AmaxScope.TPSP,
     transpose_batch_sequence: bool = False,
     output_amax_when_no_scaling: bool = False,
+    out_dtype=None,
     mesh_resource=None,
 ) -> tuple[Union[jnp.ndarray, ScaledTensor], jnp.ndarray]:
     """Root mean square normalization forward pass with optional quantization.
@@ -1317,13 +1346,20 @@ def rmsnorm_fwd(
         - Reciprocal of the root mean square of the input tensor.
             Shape: (..., 1)
     """
+    out_dtype = dtypes.canonicalize_dtype(x.dtype if out_dtype is None else out_dtype)
     if not NormFwdPrimitive.enabled():
-        output, rsigma = _jax_rmsnorm(x, gamma, zero_centered_gamma, epsilon)
+        norm_dtype = (
+            out_dtype if quantizer is None else _norm_quantization_input_dtype(x.dtype, quantizer)
+        )
+        output, rsigma = _jax_rmsnorm(x, gamma, zero_centered_gamma, epsilon, out_dtype=norm_dtype)
         if quantizer is not None:
+            if _quantize_uses_native(quantizer):
+                output = _preserve_norm_storage(output)
             output = quantize(
                 output,
                 quantizer,
                 flatten_axis=-1,
+                dq_dtype=out_dtype,
                 amax_scope=amax_scope,
                 transpose_batch_sequence=transpose_batch_sequence,
                 mesh_resource=mesh_resource,
@@ -1332,7 +1368,7 @@ def rmsnorm_fwd(
 
     # TE/common does not support normalization with colwise only quantization yet
     if quantizer is not None and quantizer.q_layout.is_colwise_only:
-        return _jax_rmsnorm(x, gamma, zero_centered_gamma, epsilon, quantizer)
+        return _jax_rmsnorm(x, gamma, zero_centered_gamma, epsilon, quantizer, out_dtype)
 
     scale = (
         quantizer.scale
@@ -1352,7 +1388,7 @@ def rmsnorm_fwd(
             norm_type=NVTE_Norm_Type.RMSNorm,
             zero_centered_gamma=zero_centered_gamma,
             epsilon=epsilon,
-            out_dtype=x.dtype,
+            out_dtype=out_dtype,
             scaling_mode=ScalingMode.NO_SCALING.value,
             quantize_layout=QuantizeLayout.ROWWISE,
             scale_dtype=jnp.float32,
@@ -1362,19 +1398,14 @@ def rmsnorm_fwd(
             is_outer=True,
             mesh_resource=_mesh_resource_snapshot(mesh_resource),
         )
-        # cuDNN does not support amax output for non quantized output
-        updated_amax = (
-            updated_amax
-            if output_amax_when_no_scaling and not is_norm_fwd_cudnn_enabled(ScalingMode.NO_SCALING)
-            else None
-        )
+        updated_amax = updated_amax if output_amax_when_no_scaling else None
         return NoScaleTensor(data=output, amax=updated_amax), rsigma
 
     if (
         quantizer.scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING
         or quantizer.scaling_mode.is_nvfp4_scaling
     ):
-        # Current scaling does not support fused operations. Perform norm in higher precision then quantize after.
+        # This path uses a separate quantizer for amax reductions and recipe options.
         out, rsigma = rmsnorm_fwd(
             x=x,
             gamma=gamma,
@@ -1384,11 +1415,13 @@ def rmsnorm_fwd(
             amax_scope=amax_scope,
             transpose_batch_sequence=transpose_batch_sequence,
             output_amax_when_no_scaling=True,
+            out_dtype=_norm_quantization_input_dtype(x.dtype, quantizer),
             mesh_resource=mesh_resource,
         )
         out = quantize(
             out,
             quantizer=quantizer,
+            dq_dtype=out_dtype,
             amax_scope=amax_scope,
             transpose_batch_sequence=transpose_batch_sequence,
             mesh_resource=mesh_resource,
@@ -1455,7 +1488,7 @@ def rmsnorm_fwd(
         colwise_data=colwise_casted_output,
         colwise_scale_inv=colwise_scale_inv,
         scaling_mode=quantizer.scaling_mode,
-        dq_dtype=x.dtype,
+        dq_dtype=out_dtype,
         q_layout=quantizer.q_layout,
         data_layout=quantizer.get_data_layout(),
     )
@@ -1495,7 +1528,12 @@ def rmsnorm_bwd(
     """
     if not NormBwdPrimitive.enabled():
         _, vjp_func = jax.vjp(
-            partial(_jax_rmsnorm, zero_centered_gamma=zero_centered_gamma, epsilon=epsilon),
+            partial(
+                _jax_rmsnorm,
+                zero_centered_gamma=zero_centered_gamma,
+                epsilon=epsilon,
+                out_dtype=dz.dtype,
+            ),
             x,
             gamma,
         )
@@ -1525,6 +1563,7 @@ def normalization_fwd(
     quantizer: Optional[Quantizer],
     amax_scope: AmaxScope = AmaxScope.LOCAL,
     transpose_batch_sequence: bool = False,
+    out_dtype=None,
     mesh_resource=None,
 ):
     """Common wrapper for normalization forward pass.
@@ -1570,6 +1609,7 @@ def normalization_fwd(
             quantizer,
             amax_scope=amax_scope,
             transpose_batch_sequence=transpose_batch_sequence,
+            out_dtype=out_dtype,
             mesh_resource=mesh_resource,
         )
     elif norm_type == "rmsnorm":
@@ -1584,6 +1624,7 @@ def normalization_fwd(
             quantizer,
             amax_scope=amax_scope,
             transpose_batch_sequence=transpose_batch_sequence,
+            out_dtype=out_dtype,
             mesh_resource=mesh_resource,
         )
         mu = None

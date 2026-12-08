@@ -36,6 +36,7 @@ from ..cpp_extensions import (
     jax_scaled_masked_softmax,
     jax_scaled_upper_triang_masked_softmax,
 )
+from ..cpp_extensions.normalization import NormBwdPrimitive, NormFwdPrimitive
 from ..quantize import (
     QuantizerFactory,
     get_global_quantize_recipe,
@@ -83,7 +84,7 @@ def _create_layernorm_parameters(
     scale_axes,
     bias_init,
     bias_axes,
-    input_dtype,
+    legacy_compute_dtype,
     dtype,
 ):
     scale = module.param(
@@ -91,7 +92,7 @@ def _create_layernorm_parameters(
         nn.with_logical_partitioning(scale_init, scale_axes),
         shape,
         dtype,
-    ).astype(input_dtype)
+    )
 
     norm_type = canonicalize_norm_type(norm_type)
     if norm_type == "layernorm":
@@ -100,10 +101,22 @@ def _create_layernorm_parameters(
             nn.with_logical_partitioning(bias_init, bias_axes),
             shape,
             dtype,
-        ).astype(input_dtype)
+        )
     else:
         assert norm_type == "rmsnorm"
         bias = None
+
+    # JAX custom calls currently run without CuTeDSL. A Flax normalization uses
+    # the input dtype as the output dtype, so its output gradient has that dtype
+    # too. The compiled backward needs the gradient and weight dtypes to match.
+    if (
+        legacy_compute_dtype is not None
+        and scale.dtype != legacy_compute_dtype
+        and (NormFwdPrimitive.enabled() or NormBwdPrimitive.enabled())
+    ):
+        scale = scale.astype(legacy_compute_dtype)
+        if bias is not None:
+            bias = bias.astype(legacy_compute_dtype)
 
     return scale, bias
 
@@ -310,6 +323,9 @@ class LayerNorm(nn.Module):  # pylint: disable=too-few-public-methods
     -----------------------
     dtype: jax.numpy.dtype, default  = jax.numpy.float32
         The data type used to allocate the initial parameters.
+    out_dtype: jax.numpy.dtype or None, default = None
+        Defaults to the input dtype, which custom calls also use for parameter computation.
+        Setting an explicit output dtype preserves the parameter dtype during computation.
     """
 
     epsilon: float = 1e-6
@@ -320,6 +336,7 @@ class LayerNorm(nn.Module):  # pylint: disable=too-few-public-methods
     bias_init: Initializer = nn.initializers.zeros
     bias_axes: Tuple[str, ...] = ("embed",)
     dtype: DType = jnp.float32
+    out_dtype: Optional[DType] = None
 
     def __post_init__(self):
         self.scale_init = _obtain_default_layernorm_scale_init_if_need(
@@ -354,7 +371,7 @@ class LayerNorm(nn.Module):  # pylint: disable=too-few-public-methods
             self.scale_axes,
             self.bias_init,
             self.bias_axes,
-            input_dtype,
+            input_dtype if self.out_dtype is None else None,
             self.dtype,
         )
         out = layernorm(
@@ -364,8 +381,8 @@ class LayerNorm(nn.Module):  # pylint: disable=too-few-public-methods
             norm_type=self.layernorm_type,
             zero_centered_gamma=self.zero_centered_gamma,
             epsilon=self.epsilon,
+            out_dtype=self.out_dtype,
         )
-        assert out.dtype == input_dtype
         return out
 
 

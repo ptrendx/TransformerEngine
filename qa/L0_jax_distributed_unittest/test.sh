@@ -37,6 +37,12 @@ wait
 TE_PATH=$TE_PATH bash $TE_PATH/examples/jax/collective_gemm/run_test_cgemm.sh || test_fail "run_test_cgemm.sh"
 wait
 
+# Exercise the 2x2 dense mesh with one GPU visible to each JAX process.
+NUM_PROCESSES=4 SCRIPT_NAME="$TE_PATH/tests/jax/multi_process_pytest.py" \
+    bash "$TE_PATH/tests/jax/multi_process_launch.sh" \
+    "$TE_PATH/tests/jax/test_dense_mesh_resource.py::test_fused_dense_override_parameter_gradients" \
+    || test_fail "test_fused_dense_override_parameter_gradients"
+
 # NCCL EP example (ep_moe.py). Self-skips on <4 GPUs or platforms without NVLink.
 TE_PATH=$TE_PATH bash $TE_PATH/examples/jax/ep/run_test_ep.sh || test_fail "run_test_ep.sh"
 wait

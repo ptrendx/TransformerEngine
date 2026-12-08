@@ -12,12 +12,12 @@
 namespace transformer_engine {
 namespace jax {
 
-pybind11::tuple GetNormForwardWorkspaceSizes(size_t batch_size, size_t hidden_size, DType in_dtype,
-                                             DType w_dtype, DType out_dtype,
-                                             NVTE_Norm_Type norm_type,
-                                             JAXX_Scaling_Mode scaling_mode,
-                                             bool zero_centered_gamma, float epsilon, int sm_margin,
-                                             bool is_training) {
+pybind11::tuple GetNormForwardWorkspaceSizes(
+    size_t batch_size, size_t hidden_size, DType in_dtype, DType w_dtype, DType out_dtype,
+    NVTE_Norm_Type norm_type, JAXX_Scaling_Mode scaling_mode, bool zero_centered_gamma,
+    float epsilon, int sm_margin, JAXX_Quantize_Layout quantize_layout, DType scale_dtype,
+    const std::vector<size_t> &rowwise_scale_shape,
+    const std::vector<size_t> &columnwise_scale_shape, bool output_amax_when_no_scaling) {
   auto input_shape = std::vector<size_t>{batch_size, hidden_size};
   auto weight_shape = std::vector<size_t>{hidden_size};
   auto intermediates_shape = std::vector<size_t>{batch_size};
@@ -29,12 +29,28 @@ pybind11::tuple GetNormForwardWorkspaceSizes(size_t batch_size, size_t hidden_si
 
   auto output_tensor = TensorWrapper(get_nvte_scaling_mode(scaling_mode));
   output_tensor.set_rowwise_data(nullptr, out_dtype, input_shape);
-  output_tensor.set_amax(nullptr, DType::kFloat32, std::vector<size_t>{1});
-
-  // WAR: NVTE Norms query the is_training from whereas columwise_data is allocated
-  if (is_training && scaling_mode == JAXX_Scaling_Mode::MXFP8_1D_SCALING) {
-    int temp = 1;
-    output_tensor.set_columnwise_data(static_cast<void *>(&temp), out_dtype, input_shape);
+  // The common workspace query reads the descriptors and tests pointer presence and alignment.
+  // It does not access output data or scaling metadata.
+  alignas(16) float placeholder = 0;
+  const std::vector<size_t> one{1};
+  const auto scale_shape = [](const std::vector<size_t> &shape) {
+    return std::vector<size_t>{transformer_engine::product(shape, 0, shape.size() - 1),
+                               shape.back()};
+  };
+  if (scaling_mode == JAXX_Scaling_Mode::DELAYED_TENSOR_SCALING) {
+    output_tensor.set_amax(&placeholder, DType::kFloat32, one);
+    output_tensor.set_scale(&placeholder, DType::kFloat32, one);
+  } else if (output_amax_when_no_scaling) {
+    output_tensor.set_amax(&placeholder, DType::kFloat32, one);
+  }
+  if (is_fp8_dtype(out_dtype)) {
+    output_tensor.set_rowwise_scale_inv(&placeholder, scale_dtype,
+                                        scale_shape(rowwise_scale_shape));
+  }
+  if (is_quantize_2x2x(quantize_layout)) {
+    output_tensor.set_columnwise_data(nullptr, out_dtype, input_shape);
+    output_tensor.set_columnwise_scale_inv(&placeholder, scale_dtype,
+                                           scale_shape(columnwise_scale_shape));
   }
 
   // dummy tensor wrappers that will carry workspace size info later
@@ -44,15 +60,15 @@ pybind11::tuple GetNormForwardWorkspaceSizes(size_t batch_size, size_t hidden_si
     auto beta_tensor = TensorWrapper(nullptr, weight_shape, w_dtype);
     auto mu_tensor = TensorWrapper(nullptr, intermediates_shape, DType::kFloat32);
 
-    nvte_layernorm_fwd(input_tensor.data(), gamma_tensor.data(), beta_tensor.data(), epsilon,
-                       output_tensor.data(), mu_tensor.data(), rsigma_tensor.data(),
-                       dummy_work_tensor.data(), num_sm, zero_centered_gamma, nullptr);
+    nvte_layernorm_fwd_v2(input_tensor.data(), gamma_tensor.data(), beta_tensor.data(), epsilon,
+                          output_tensor.data(), mu_tensor.data(), rsigma_tensor.data(),
+                          dummy_work_tensor.data(), num_sm, zero_centered_gamma, nullptr, nullptr);
   } else {
     NVTE_CHECK(scaling_mode != JAXX_Scaling_Mode::DELAYED_TENSOR_SCALING || !zero_centered_gamma,
                "rmsnorm doesn't support zero_centered_gamma.");
-    nvte_rmsnorm_fwd(input_tensor.data(), gamma_tensor.data(), epsilon, output_tensor.data(),
-                     rsigma_tensor.data(), dummy_work_tensor.data(), num_sm, zero_centered_gamma,
-                     nullptr);
+    nvte_rmsnorm_fwd_v2(input_tensor.data(), gamma_tensor.data(), epsilon, output_tensor.data(),
+                        rsigma_tensor.data(), dummy_work_tensor.data(), num_sm, zero_centered_gamma,
+                        nullptr, nullptr);
   }
 
   auto work_shape = MakeShapeVector(dummy_work_tensor.shape());
@@ -150,15 +166,15 @@ Error_Type NormForwardFFI(cudaStream_t stream, Buffer_Type x_buf, Buffer_Type sc
     auto beta_tensor = TensorWrapper(beta, gamma_shape, w_dtype);
     auto mu_tensor = TensorWrapper(mu, intermediates_shape, DType::kFloat32);
 
-    nvte_layernorm_fwd(input_tensor.data(), gamma_tensor.data(), beta_tensor.data(), _epsilon,
-                       output_tensor.data(), mu_tensor.data(), rsigma_tensor.data(),
-                       workspace_tensor.data(), num_sm, zero_centered_gamma, stream);
+    nvte_layernorm_fwd_v2(input_tensor.data(), gamma_tensor.data(), beta_tensor.data(), _epsilon,
+                          output_tensor.data(), mu_tensor.data(), rsigma_tensor.data(),
+                          workspace_tensor.data(), num_sm, zero_centered_gamma, nullptr, stream);
   } else {
     NVTE_CHECK(scaling_mode != JAXX_Scaling_Mode::DELAYED_TENSOR_SCALING || !zero_centered_gamma,
                "rmsnorm doesn't support zero_centered_gamma.");
-    nvte_rmsnorm_fwd(input_tensor.data(), gamma_tensor.data(), _epsilon, output_tensor.data(),
-                     rsigma_tensor.data(), workspace_tensor.data(), num_sm, zero_centered_gamma,
-                     stream);
+    nvte_rmsnorm_fwd_v2(input_tensor.data(), gamma_tensor.data(), _epsilon, output_tensor.data(),
+                        rsigma_tensor.data(), workspace_tensor.data(), num_sm, zero_centered_gamma,
+                        nullptr, stream);
   }
   return ffi_with_cuda_error_check();
 }
@@ -228,15 +244,16 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(NormForwardInitializeHandler, NormForwardInitializ
                                   .Attr<bool>("output_amax_when_no_scaling"));
 
 pybind11::tuple GetNormBackwardWorkspaceSizes(size_t batch_size, size_t hidden_size, DType in_dtype,
-                                              DType w_dtype, NVTE_Norm_Type norm_type,
-                                              bool zero_centered_gamma, int sm_margin) {
+                                              DType w_dtype, DType dz_dtype,
+                                              NVTE_Norm_Type norm_type, bool zero_centered_gamma,
+                                              int sm_margin) {
   auto input_shape = std::vector<size_t>{batch_size, hidden_size};
   auto weight_shape = std::vector<size_t>{hidden_size};
   auto intermediates_shape = std::vector<size_t>{batch_size};
   auto intermediates_dtype = DType::kFloat32;
 
   // empty tensor wrappers are okay just to get workspace size
-  auto dz_tensor = TensorWrapper(nullptr, input_shape, in_dtype);
+  auto dz_tensor = TensorWrapper(nullptr, input_shape, dz_dtype);
   auto rsigma_tensor = TensorWrapper(nullptr, intermediates_shape, intermediates_dtype);
   auto x_tensor = TensorWrapper(nullptr, input_shape, in_dtype);
   auto gamma_tensor = TensorWrapper(nullptr, weight_shape, w_dtype);
@@ -299,18 +316,18 @@ Error_Type NormBackwardFFI(cudaStream_t stream, Buffer_Type dz_buf, Buffer_Type 
   auto intermediates_shape = std::vector<size_t>{batch_size};
   auto intermediates_dtype = DType::kFloat32;
 
-  // assume input type = output type
-  auto *grad_output = ograd;
-  auto x_dtype = in_dtype;
-  auto dz_tensor = TensorWrapper(grad_output, input_shape, x_dtype);
+  auto dz_dtype = convert_ffi_datatype_to_te_dtype(dz_buf.element_type());
+  auto dz_tensor = TensorWrapper(ograd, input_shape, dz_dtype);
 
   auto rsigma_tensor = TensorWrapper(rsigma, intermediates_shape, intermediates_dtype);
 
-  auto x_tensor = TensorWrapper(input, input_shape, x_dtype);
+  auto x_tensor = TensorWrapper(input, input_shape, in_dtype);
 
   auto gamma_tensor = TensorWrapper(gamma, weight_shape, w_dtype);
-  auto xgrad_tensor = TensorWrapper(xgrad, input_shape, x_dtype);
-  auto wgrad_tensor = TensorWrapper(wgrad, weight_shape, w_dtype);
+  auto xgrad_tensor = TensorWrapper(xgrad, input_shape,
+                                    convert_ffi_datatype_to_te_dtype(xgrad_buf->element_type()));
+  auto wgrad_tensor = TensorWrapper(wgrad, weight_shape,
+                                    convert_ffi_datatype_to_te_dtype(wgrad_buf->element_type()));
 
   auto num_sm = cudaDevicePropertiesManager::Instance().GetMultiProcessorCount() - _sm_margin;
 
@@ -319,7 +336,8 @@ Error_Type NormBackwardFFI(cudaStream_t stream, Buffer_Type dz_buf, Buffer_Type 
 
   if (static_cast<NVTE_Norm_Type>(norm_type) == NVTE_Norm_Type::LayerNorm) {
     auto mu_tensor = TensorWrapper(mu, intermediates_shape, intermediates_dtype);
-    auto dbeta_tensor = TensorWrapper(dbeta, weight_shape, w_dtype);
+    auto dbeta_tensor = TensorWrapper(dbeta, weight_shape,
+                                      convert_ffi_datatype_to_te_dtype(dbeta_buf->element_type()));
 
     nvte_layernorm_bwd(dz_tensor.data(), x_tensor.data(), mu_tensor.data(), rsigma_tensor.data(),
                        gamma_tensor.data(), xgrad_tensor.data(), wgrad_tensor.data(),

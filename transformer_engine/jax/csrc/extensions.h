@@ -106,16 +106,17 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(NormForwardHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(NormBackwardInitializeHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(NormBackwardHandler);
 
-pybind11::tuple GetNormForwardWorkspaceSizes(size_t batch_size, size_t hidden_size, DType in_dtype,
-                                             DType w_dtype, DType out_dtype,
-                                             NVTE_Norm_Type norm_type,
-                                             JAXX_Scaling_Mode scaling_mode,
-                                             bool zero_centered_gamma, float epsilon, int sm_margin,
-                                             bool is_training);
+pybind11::tuple GetNormForwardWorkspaceSizes(
+    size_t batch_size, size_t hidden_size, DType in_dtype, DType w_dtype, DType out_dtype,
+    NVTE_Norm_Type norm_type, JAXX_Scaling_Mode scaling_mode, bool zero_centered_gamma,
+    float epsilon, int sm_margin, JAXX_Quantize_Layout quantize_layout, DType scale_dtype,
+    const std::vector<size_t> &rowwise_scale_shape,
+    const std::vector<size_t> &columnwise_scale_shape, bool output_amax_when_no_scaling);
 
 pybind11::tuple GetNormBackwardWorkspaceSizes(size_t batch_size, size_t hidden_size, DType in_dtype,
-                                              DType w_dtype, NVTE_Norm_Type norm_type,
-                                              bool zero_centered_gamma, int sm_margin);
+                                              DType w_dtype, DType dz_dtype,
+                                              NVTE_Norm_Type norm_type, bool zero_centered_gamma,
+                                              int sm_margin);
 
 // Quantization
 XLA_FFI_DECLARE_HANDLER_SYMBOL(DBiasQuantizeHandler);

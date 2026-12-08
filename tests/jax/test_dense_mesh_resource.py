@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import multihost_utils
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from flax.linen import logical_axis_rules
 from utils import assert_allclose
@@ -246,18 +247,26 @@ def test_tuple_global_fsdp_forward_and_vjp(operation, weight_axes):
 
 @pytest.mark.parametrize("operation", ["layernorm_dense", "layernorm_mlp"])
 def test_fused_dense_override_parameter_gradients(operation):
-    if jax.device_count() < 4:
-        pytest.skip("Requires four GPUs")
-    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("fsdp", "expert"))
+    if jax.process_count() != 4 or jax.local_device_count() != 1:
+        pytest.skip("Requires four processes with one GPU each; see multi_process_launch.sh")
+    mesh = Mesh(np.array(jax.devices()).reshape(2, 2), ("fsdp", "expert"))
     axes = ("fsdp", "expert")
     resource = MeshResource(fsdp_resource=axes)
     x = jax.random.normal(jax.random.key(0), (128, 128))
     w1 = jax.random.normal(jax.random.key(1), (128, 1, 128)) / 16
     w2 = jax.random.normal(jax.random.key(2), (128, 128)) / 16
     gamma, bias = jnp.ones(128), jnp.zeros(128)
-    x = jax.device_put(x, NamedSharding(mesh, P(axes, None)))
-    w1 = jax.device_put(w1, NamedSharding(mesh, P(None, None, axes)))
-    w2 = jax.device_put(w2, NamedSharding(mesh, P(None, axes)))
+
+    def place(array, spec):
+        host = np.asarray(array)
+        return jax.make_array_from_callback(host.shape, NamedSharding(mesh, spec), host.__getitem__)
+
+    args = tuple(
+        place(array, spec)
+        for array, spec in zip(
+            (x, w1, w2, gamma, bias), (P(axes, None), P(None, None, axes), P(None, axes), P(), P())
+        )
+    )
 
     def forward(x, w1, w2, gamma, bias, mesh_resource=None):
         if operation == "layernorm_dense":
@@ -281,11 +290,19 @@ def test_fused_dense_override_parameter_gradients(operation):
             normalized = jax.nn.relu(jnp.dot(normalized, w1[:, 0, :]) + bias)
         return jnp.dot(normalized, w2) + bias
 
-    args = x, w1, w2, gamma, bias
     fn = jax.jit(partial(_value_and_grads, partial(forward, mesh_resource=resource)))
     with jax.set_mesh(mesh), global_shard_guard(MeshResource(fsdp_resource="wrong")):
         actual = fn(*args)
-    _assert_matches_single_device_and_reference(actual, forward, reference, *args)
+
+    # Materialize the full mesh result before comparing on each rank's local GPU.
+    def gather(array):
+        if array.is_fully_addressable:
+            return np.asarray(array)
+        return multihost_utils.process_allgather(array, tiled=True)
+
+    actual, args = jax.tree.map(gather, (actual, args))
+    with jax.default_device(jax.local_devices()[0]):
+        _assert_matches_single_device_and_reference(actual, forward, reference, *args)
 
 
 def test_quantization_override_amax_and_bias_reductions():

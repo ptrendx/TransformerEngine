@@ -1615,7 +1615,7 @@ def dtype_tols(
     # Estimate floating-point error
     finfo = jnp.finfo(dtype)
     eps_relaxed = math.pow(finfo.eps, 2 / 3)
-    with jax.default_device(jax.devices("cpu")[0]):
+    with jax.default_device(jax.local_devices(backend="cpu")[0]):
         if isinstance(reference_value, (float, int)):
             reference_value = jnp.array(reference_value, dtype=dtype)
         else:

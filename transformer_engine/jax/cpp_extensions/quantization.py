@@ -784,6 +784,15 @@ def _jax_quantize_dbias(
     )
 
 
+def _quantize_uses_native(quantizer: Quantizer, primitive=QuantizePrimitive) -> bool:
+    """Whether quantization runs as native JAX operations."""
+    unsupported_layout = quantizer.q_layout.is_colwise_only and not (
+        quantizer.scaling_mode == ScalingMode.NVFP4_1D_SCALING
+        and getattr(quantizer, "use_rht", False)
+    )
+    return unsupported_layout or not primitive.enabled()
+
+
 def _quantize_dbias_impl(
     x: Union[jnp.ndarray, NoScaleTensor],
     quantizer: Quantizer,
@@ -813,15 +822,8 @@ def _quantize_dbias_impl(
             dbias = _jax_dbias(x.data, dtype=dq_dtype, flatten_axis=flatten_axis)
         return x, dbias
 
-    # If TE/common custom quantize op is disabled, or if quantizer layout is COLWISE,
-    # fall back on the native-JAX quantize implementation
     PrimitiveClass = DBiasQuantizePrimitive if is_dbias else QuantizePrimitive
-    is_unsupported = quantizer.q_layout.is_colwise_only and not (
-        quantizer.scaling_mode == ScalingMode.NVFP4_1D_SCALING
-        and hasattr(quantizer, "use_rht")
-        and quantizer.use_rht
-    )
-    if is_unsupported or not PrimitiveClass.enabled():
+    if _quantize_uses_native(quantizer, PrimitiveClass):
         if is_dbias:
             return _jax_quantize_dbias(
                 x,
@@ -983,6 +985,7 @@ def quantize(
     amax_scope: AmaxScope = AmaxScope.LOCAL,
     transpose_batch_sequence: bool = False,
     mesh_resource=None,
+    dq_dtype: Optional[jnp.dtype] = None,
 ) -> Tuple[ScaledTensor]:
     """Quantize input tensor according to the quantizer.
 
@@ -992,8 +995,8 @@ def quantize(
         quantizer: Quantizer for FP8 quantization of the output.
         flatten_axis: The quantization axis in which input data can be flattened to 2D for quantization.
             Defaults to -1.
-            is None.
         amax_scope: Indicate the scope to run amax calculation. This only works when using current-scaling. Default is AmaxScope.LOCAL.
+        dq_dtype: Optional dtype for the dequantized output. Defaults to the input dtype.
 
     Returns:
         A ScaledTensor containing the quantized input tensor.
@@ -1001,6 +1004,7 @@ def quantize(
     out, _ = _quantize_dbias_impl(
         x,
         quantizer=quantizer,
+        dq_dtype=dq_dtype,
         flatten_axis=flatten_axis,
         amax_scope=amax_scope,
         transpose_batch_sequence=transpose_batch_sequence,

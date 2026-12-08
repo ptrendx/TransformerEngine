@@ -12,7 +12,7 @@ import numpy as np
 import jax.numpy as jnp
 import pytest
 from jax import jit, value_and_grad
-from functools import reduce
+from functools import partial, reduce
 from typing import Union
 import operator
 
@@ -25,7 +25,9 @@ from transformer_engine.jax.layernorm import layernorm
 from transformer_engine.jax.layernorm_mlp import layernorm_mlp
 
 from transformer_engine.jax.cpp_extensions.activation import _jax_act_lu, _jax_quantize_dact_dbias
+from transformer_engine.jax.cpp_extensions.misc import get_cudnn_version
 from transformer_engine.jax.cpp_extensions.normalization import (
+    NormFwdPrimitive,
     _jax_layernorm,
     _jax_rmsnorm,
     is_norm_zero_centered_gamma_in_weight_dtype,
@@ -389,6 +391,172 @@ NORM_OUTPUT_DTYPES = {
 }
 
 
+@pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
+@pytest.mark.parametrize("jit_enabled", [False, True])
+@pytest.mark.parametrize("out_dtype", [None, jnp.bfloat16])
+def test_norm_logical_dtype(norm_type, jit_enabled, out_dtype, monkeypatch):
+    """The output has its requested dtype and VJP cotangents match each primal."""
+    # JAX disables CuTeDSL. Its native forward supports these mixed weights, and TE's
+    # backward supports FP32 input with BF16 weights when the output gradient is BF16.
+    use_te_bwd = out_dtype == jnp.bfloat16
+    monkeypatch.setenv(
+        "NVTE_JAX_CUSTOM_CALLS", f"NormFwdPrimitive=false,NormBwdPrimitive={use_te_bwd}"
+    )
+    x = jnp.ones((32, 128), dtype=jnp.float32)
+    gamma = jnp.ones(128, dtype=jnp.bfloat16)
+    beta = jnp.zeros_like(gamma) if norm_type == "layernorm" else None
+
+    def forward_and_vjp(x, gamma, beta):
+        y, pullback = jax.vjp(
+            lambda x, g, b: layernorm(x, g, b, norm_type, out_dtype=out_dtype), x, gamma, beta
+        )
+        return y, pullback(jnp.ones_like(y))
+
+    run = jit(forward_and_vjp) if jit_enabled else forward_and_vjp
+    y, (dx, dgamma, dbeta) = jax.block_until_ready(run(x, gamma, beta))
+    assert y.dtype == (out_dtype or x.dtype)
+    assert dx.dtype == x.dtype and dgamma.dtype == gamma.dtype
+    if beta is not None:
+        assert dbeta.dtype == beta.dtype
+
+
+@pytest.mark.parametrize("explicit_dtype", [False, True])
+def test_flax_norm_output_dtype(explicit_dtype, monkeypatch):
+    """Flax preserves parameter storage and gradient dtypes for default and explicit output."""
+    from transformer_engine.jax.flax import LayerNorm
+
+    # Exercise the custom call with Flax's default output dtype. Native JAX supports
+    # independent input, weight and output dtypes for the explicit-dtype case.
+    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "false" if explicit_dtype else "true")
+    x_dtype = jnp.float32 if explicit_dtype else jnp.bfloat16
+    w_dtype = jnp.bfloat16 if explicit_dtype else jnp.float32
+    y_dtype = jnp.bfloat16
+    module = LayerNorm(dtype=w_dtype, out_dtype=y_dtype if explicit_dtype else None)
+    x = jnp.ones((32, 128), dtype=x_dtype)
+    variables = module.init(jax.random.PRNGKey(0), x)
+    y, pullback = jax.vjp(module.apply, variables, x)
+    dvars, dx = jax.block_until_ready(pullback(jnp.ones_like(y)))
+    assert y.dtype == y_dtype and dx.dtype == x_dtype
+    assert all(leaf.dtype == w_dtype for leaf in jax.tree.leaves(variables["params"]))
+    assert all(leaf.dtype == w_dtype for leaf in jax.tree.leaves(dvars["params"]))
+
+
+@pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
+def test_norm_ffi_output_dtype(norm_type, monkeypatch):
+    """The FFI writes BF16 output from FP32 operands through the registered TE forward."""
+    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "NormFwdPrimitive=true")
+    x = jnp.ones((32, 128), dtype=jnp.float32)
+    gamma = jnp.ones(128, dtype=x.dtype)
+    beta = jnp.zeros_like(gamma) if norm_type == "layernorm" else None
+    y = jit(lambda x, g, b: layernorm(x, g, b, norm_type, out_dtype=jnp.bfloat16))(x, gamma, beta)
+    assert y.block_until_ready().dtype == jnp.bfloat16
+
+
+def alternating_unit_norm_input(rows, dtype):
+    units = jnp.array([1.0, -1.0], dtype=dtype)
+    return jnp.broadcast_to(units, (rows, 64, 2)).reshape(rows, 128)
+
+
+def make_fp8_current_quantizer(layout=QuantizeLayout.ROWWISE):
+    return QuantizerFactory.create(
+        scaling_mode=ScalingMode.CURRENT_TENSOR_SCALING,
+        q_dtype=jnp.float8_e4m3fn,
+        q_layout=layout,
+    )
+
+
+def run_quantized_norm_fwd(norm_type, x, gamma, beta, make_quantizer, epsilon=0.0):
+    def forward(x, gamma, beta):
+        out, _, _ = tex.normalization_fwd(
+            x, gamma, beta, False, epsilon, norm_type, make_quantizer(), out_dtype=jnp.float32
+        )
+        return out
+
+    return jit(forward)(x, gamma, beta)
+
+
+@pytest.mark.skipif(not is_fp8_supported, reason=fp8_unsupported_reason)
+@pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
+@pytest.mark.parametrize(
+    ("custom_calls", "layout"),
+    [
+        ("NormFwdPrimitive=true", QuantizeLayout.ROWWISE),
+        ("NormFwdPrimitive=true", QuantizeLayout.COLWISE),
+        ("NormFwdPrimitive=false", QuantizeLayout.ROWWISE),
+        ("false", QuantizeLayout.ROWWISE),
+    ],
+)
+def test_norm_current_scaling_storage_dtype(norm_type, custom_calls, layout, monkeypatch):
+    """A separate quantizer reads BF16 affine values and preserves the requested logical dtype."""
+    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", custom_calls)
+    x = alternating_unit_norm_input(64, jnp.float32)
+    # The second scaled magnitude is about 231.7 from FP32 and 232.75 from BF16,
+    # on opposite sides of the E4M3 rounding midpoint 232.
+    weights = jnp.array([1.0 + 5.0 / 4096, 2121.0 / 4096], dtype=jnp.float32)
+    gamma = jnp.zeros((128,), dtype=jnp.float32).at[:2].set(weights)
+    beta = jnp.zeros_like(gamma) if norm_type == "layernorm" else None
+
+    make_quantizer = partial(make_fp8_current_quantizer, layout)
+    out = run_quantized_norm_fwd(norm_type, x, gamma, beta, make_quantizer)
+    assert out.dq_dtype == jnp.float32
+    assert out.dequantize().dtype == jnp.float32
+    np.testing.assert_allclose(out.scale_inv, [1.0 / 448.0], rtol=2e-7)
+    # At epsilon zero the alternating unit values give exact normalization statistics.
+    # Quantize the independently calculated affine output with and without BF16 storage.
+    quantize = jit(lambda values: tex.quantize(values, make_quantizer(), dq_dtype=jnp.float32))
+    affine = x * gamma
+    bf16 = quantize(affine.astype(jnp.bfloat16))
+    fp32 = quantize(affine)
+    np.testing.assert_array_equal(out.data.astype(jnp.float32), bf16.data.astype(jnp.float32))
+    bf16_probe = bf16.data[1, 0] if layout.is_colwise_only else bf16.data[0, 1]
+    fp32_probe = fp32.data[1, 0] if layout.is_colwise_only else fp32.data[0, 1]
+    assert float(bf16_probe) == -240.0
+    assert float(fp32_probe) == -224.0
+
+
+@pytest.mark.skipif(not is_fp8_supported, reason=fp8_unsupported_reason)
+@pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
+def test_native_norm_fp16_subnormal_storage(norm_type, monkeypatch):
+    """Native quantization keeps rounded FP16 subnormal affine values."""
+    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "false")
+    x = alternating_unit_norm_input(64, jnp.float16)
+    unit = 2**-24
+    weights = jnp.array([3 * unit, unit], dtype=jnp.float16)
+    gamma = jnp.zeros((128,), dtype=jnp.float16).at[:2].set(weights)
+    beta = jnp.zeros_like(gamma) if norm_type == "layernorm" else None
+
+    out = run_quantized_norm_fwd(
+        norm_type, x, gamma, beta, make_fp8_current_quantizer, epsilon=7.0 / 9.0
+    )
+    # rsigma is 0.75. With FP16 storage the affine magnitudes round to 2 and 1 subnormal units.
+    np.testing.assert_allclose(out.scale_inv, [2 * unit / 448.0], rtol=2e-7, atol=0)
+    expected = np.broadcast_to([448.0, -224.0], (x.shape[0], 2))
+    np.testing.assert_array_equal(out.data[:, :2].astype(jnp.float32), expected)
+
+
+@pytest.mark.skipif(not is_fp4_supported, reason=fp4_unsupported_reason)
+@pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
+def test_norm_nvfp4_rht_storage_dtype(norm_type):
+    """RHT uses BF16 operands even when the normalization and logical output use FP32."""
+    x = alternating_unit_norm_input(128, jnp.float32)
+    gamma = jnp.linspace(0.5, 1.7, 128, dtype=jnp.float32)
+    beta = jnp.zeros_like(gamma) if norm_type == "layernorm" else None
+
+    def make_quantizer():
+        return QuantizerFactory.create(
+            scaling_mode=ScalingMode.NVFP4_1D_SCALING,
+            q_dtype=jnp.float4_e2m1fn,
+            q_layout=QuantizeLayout.ROWWISE_COLWISE,
+            use_rht=True,
+        )
+
+    out = run_quantized_norm_fwd(norm_type, x, gamma, beta, make_quantizer)
+    ref = tex.quantize((x * gamma).astype(jnp.bfloat16), make_quantizer(), dq_dtype=jnp.float32)
+    assert out.rowwise_tensor.dq_dtype == jnp.float32
+    assert out.colwise_tensor.dq_dtype == jnp.float32
+    assert_bitwise_scaled_tensors(out, ref)
+
+
 @pytest_parametrize_wrapper("n, hidden", LN_CASES)
 @pytest_parametrize_wrapper("inp_dtype", DTYPES)
 @pytest_parametrize_wrapper("norm_type", ["layernorm", "rmsnorm"])
@@ -538,6 +706,16 @@ class TestNorm:
         quantizer, ref_quantizer = QuantizerFactory.create(
             n_quantizers=2, scaling_mode=scaling_mode, q_dtype=out_dtype, q_layout=q_layout
         )
+        materializes_output = (
+            not NormFwdPrimitive.enabled()
+            or q_layout.is_colwise_only
+            or scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING
+            or scaling_mode.is_nvfp4_scaling
+        )
+        reference_dtype = jnp.float32
+        if materializes_output:
+            reference_dtype = jnp.bfloat16 if inp_dtype == jnp.float32 else inp_dtype
+
         if norm_type == "layernorm":
             beta = jax.random.uniform(subkeys[2], (hidden,), jnp.float32, -1, 1)
             beta = jnp.asarray(beta, inp_dtype)
@@ -550,7 +728,7 @@ class TestNorm:
                 beta,
                 zero_centered_gamma,
                 epsilon,
-                quantizer=ref_quantizer,
+                out_dtype=reference_dtype,
             )
         else:
             output, rsigma = tex.rmsnorm_fwd(
@@ -561,9 +739,12 @@ class TestNorm:
                 gamma,
                 zero_centered_gamma,
                 epsilon,
-                quantizer=ref_quantizer,
+                out_dtype=reference_dtype,
             )
             ref_mu = None
+
+        normalized_ref = ref_out.data
+        ref_out = ref_quantizer.quantize(normalized_ref, dq_dtype=inp_dtype)
 
         precise_comparison = True
 
@@ -571,13 +752,26 @@ class TestNorm:
             # Larger tolerances as our JAX implementation _jax_*norm uses the compute dtype float32
             # for zero-centered gamma always
             precise_comparison = False
-        elif scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING and inp_dtype != jnp.float32:
-            # Current implementation of Current Tensor Scaling performs unfused layernorm and quantization
-            # and writes intermediate results into the input dtype, which will slightly reduce precision
-            # if the input dtype is not float32
+        elif scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING:
+            # The stored 16-bit values can round differently across normalization kernels.
             precise_comparison = False
 
-        assert_bitwise_scaled_tensors(output, ref_out, precise_comparison=precise_comparison)
+        try:
+            assert_bitwise_scaled_tensors(output, ref_out, precise_comparison=precise_comparison)
+        except AssertionError:
+            if not (
+                precise_comparison
+                and not materializes_output
+                and scaling_mode == ScalingMode.MXFP8_1D_SCALING
+                and inp_dtype != jnp.float32
+                and get_cudnn_version() >= (9, 25, 0)
+            ):
+                raise
+            # cuDNN can round the normalized values to the input dtype before its MXFP8 cast.
+            rounded_ref = ref_quantizer.quantize(
+                normalized_ref.astype(inp_dtype), dq_dtype=inp_dtype
+            )
+            assert_bitwise_scaled_tensors(output, rounded_ref)
 
         assert_allclose(rsigma, ref_rsigma, dtype=inp_dtype)
         if norm_type == "layernorm":
