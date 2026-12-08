@@ -1663,11 +1663,16 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             copy_tensor(state["amax_history_bwd"], self.fp8_meta["scaling_bwd"].amax_history)
         torch.cuda.synchronize()
 
-    def set_activation_dtype(self, inp: torch.Tensor) -> None:
+    def set_activation_dtype(
+        self, inp: torch.Tensor, *, projection_dtype: Optional[torch.dtype] = None
+    ) -> None:
         """Get activation data type for AMP."""
         # Native AMP (`torch.autocast`) gets highest priority
         if torch_is_autocast_gpu_enabled():
             self.fast_setattr("activation_dtype", torch_get_autocast_gpu_dtype())
+            return
+        if projection_dtype is not None:
+            self.fast_setattr("activation_dtype", projection_dtype)
             return
         dtype = inp.dtype
         # All checks after this have already been performed once, thus skip
@@ -1774,6 +1779,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         num_gemms: int = 1,
         allow_non_contiguous: bool = False,
         allow_different_data_and_param_types: bool = False,
+        projection_dtype: Optional[torch.dtype] = None,
     ) -> torch.Tensor:
         """Checks and prepares for FWD execution."""
         self.fast_setattr(
@@ -1798,7 +1804,10 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
                         "set_tensor_parallel_group() before forward pass when tp_size > 1."
                     )
 
-            self.set_activation_dtype(inp)
+            if projection_dtype is None:
+                self.set_activation_dtype(inp)
+            else:
+                self.set_activation_dtype(inp, projection_dtype=projection_dtype)
             self.init_fp8_metadata(num_gemms=num_gemms)
             self._check_weight_tensor_recipe_correspondence()
 

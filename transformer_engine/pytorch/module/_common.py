@@ -116,8 +116,10 @@ def apply_normalization(
     normalization: str,
     fwd_ln_sm_margin: int,
     zero_centered_gamma: bool,
+    with_stats: bool = True,
 ):
-    """Apply normalization to input."""
+    """Apply normalization to input. Without statistics (an inference: the backward will not run)
+    the returned mean and inverse standard deviation are None."""
     normalization_func = _get_normalization_func(normalization, True)
 
     inputs = (inputmat, ln_weight) if ln_bias is None else (inputmat, ln_weight, ln_bias)
@@ -130,6 +132,7 @@ def apply_normalization(
         TE_DType[output_dtype] if output_dtype in TE_DType else output_dtype,
         fwd_ln_sm_margin,
         zero_centered_gamma,
+        with_stats,
     )
 
 

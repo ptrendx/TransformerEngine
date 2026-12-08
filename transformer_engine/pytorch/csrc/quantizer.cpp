@@ -1037,6 +1037,12 @@ void Float8CurrentScalingQuantizer::quantize(const TensorWrapper& input, TensorW
   this->quantize_impl(input, out, noop_flag, true, amax_and_scale[0], amax_and_scale[1]);
 }
 
+void Float8CurrentScalingQuantizer::get_quantization_config(
+    QuantizationConfigWrapper& config, QuantizationConfigBuffers& buffers) const {
+  config.set_force_pow_2_scales(force_pow_2_scales);
+  config.set_amax_epsilon(amax_epsilon);
+}
+
 void Float8CurrentScalingQuantizer::quantize_with_amax(
     TensorWrapper& input, TensorWrapper& out, at::Tensor amax,
     const std::optional<TensorWrapper>& noop_flag) {
@@ -1434,6 +1440,12 @@ void Float8BlockQuantizer::quantize(const TensorWrapper& input, TensorWrapper& o
   NVTE_SCOPED_GIL_RELEASE({
     nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
   });
+}
+
+void Float8BlockQuantizer::get_quantization_config(QuantizationConfigWrapper& config,
+                                                   QuantizationConfigBuffers& buffers) const {
+  config.set_force_pow_2_scales(force_pow_2_scales);
+  config.set_amax_epsilon(amax_epsilon);
 }
 
 std::vector<size_t> Float8BlockQuantizer::get_scale_shape(const std::vector<size_t>& shape,
@@ -1843,6 +1855,13 @@ void MXFP8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   NVTE_SCOPED_GIL_RELEASE({
     nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
   });
+}
+
+void MXFP8Quantizer::get_quantization_config(QuantizationConfigWrapper& config,
+                                             QuantizationConfigBuffers& buffers) const {
+  if (this->with_2d_quantization) {
+    config.set_mxfp8_2d_quantization(true);
+  }
 }
 
 std::vector<size_t> MXFP8Quantizer::get_scale_shape(const std::vector<size_t>& shape,
@@ -2567,6 +2586,12 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
 void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& out,
                                    const std::optional<TensorWrapper>& noop_flag,
                                    bool compute_amax) {
+  // RHT creates NVFP4 tensor maps outside nvte_quantize_v2 and needs the same device check.
+  const int sm_arch = transformer_engine::cuda::sm_arch();
+  NVTE_CHECK(sm_arch >= 100, "NVFP4 quantization is not supported on compute capability ",
+             sm_arch / 10, ".", sm_arch % 10, sm_arch == 90 ? " (Hopper)" : "",
+             "; it requires compute capability 10.0 or newer.");
+
   at::Tensor rowwise_scales, columnwise_scales;
   std::optional<TensorWrapper> compact_out;
   std::vector<TensorWrapper> scale_inputs;
@@ -2820,6 +2845,31 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
 void NVFP4Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
                               const std::optional<TensorWrapper>& noop_flag) {
   this->quantize_impl(input, out, noop_flag, true);
+}
+
+void NVFP4Quantizer::get_quantization_config(QuantizationConfigWrapper& config,
+                                             QuantizationConfigBuffers& buffers) const {
+  config.set_nvfp4_2d_quantization(this->with_2d_quantization);
+  config.set_stochastic_rounding(this->stochastic_rounding);
+  config.set_nvfp4_4over6_mode(this->nvfp4_4over6_mode);
+  if (this->stochastic_rounding) {
+    const size_t rng_elts_per_thread = 1024;
+    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
+        std::nullopt, at::cuda::detail::getDefaultCUDAGenerator());
+    auto opts = at::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA);
+    at::PhiloxCudaState philox_args = init_philox_state(gen, rng_elts_per_thread);
+    buffers.rng_state = torch::empty({2}, opts);
+    philox_unpack(philox_args, static_cast<int64_t*>(buffers.rng_state.data_ptr()));
+    buffers.rng_state_nvte = makeTransformerEngineTensor(buffers.rng_state);
+    config.set_rng_state(buffers.rng_state_nvte.data());
+  }
+  if (this->nvfp4_4over6_mode == kNVTENVFP44Over6Disabled) {
+    if (transformer_engine::getenv<bool>("NVTE_USE_FAST_MATH")) {
+      config.set_use_fast_math(true);
+    }
+  } else if (transformer_engine::getenv<bool>("NVTE_NVFP4_4OVER6_ERR_USE_FAST_MATH")) {
+    config.set_nvfp4_4over6_err_use_fast_math(true);
+  }
 }
 
 void NVFP4Quantizer::quantize_with_amax(TensorWrapper& input, TensorWrapper& out) {

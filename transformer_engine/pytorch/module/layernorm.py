@@ -26,6 +26,9 @@ class LayerNorm(_LayerNormOp, inherit_compile_ops=True):
     parameters that match the inner-most dimensions of the input
     tensor.
 
+    The input retains its dtype during normalization. The output uses the
+    autocast dtype when enabled, or the weight dtype otherwise.
+
     Parameters
     ----------
     normalized_shape : int or iterable of int

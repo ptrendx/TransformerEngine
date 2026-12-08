@@ -317,7 +317,7 @@ class FusedMLAQUpProjFunction(torch.autograd.Function):
             None,
             eps,
             x_quantizer,
-            x2d.dtype,
+            x2d.dtype if fp8 else torch.bfloat16,
             normalization,
             int(os.getenv("NVTE_FWD_LAYERNORM_SM_MARGIN", "0")),
             zero_centered_gamma,
@@ -336,7 +336,7 @@ class FusedMLAQUpProjFunction(torch.autograd.Function):
         ctx.save_for_backward(x2d, rsigma, gamma, x_saved, w_q, cos, sin)
         ctx.wgrad_store = wgrad_store
         ctx.fuse_wgrad_accumulation = fuse_wgrad_accumulation
-        ctx.act_dtype = x.dtype
+        ctx.act_dtype = torch.bfloat16
         ctx.dims = (nh, q_head_dim, qk_head_dim, qk_pos_emb_head_dim, s, b)
         ctx.tp_group = tp_group
         ctx.sequence_parallel = sequence_parallel

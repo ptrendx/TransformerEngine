@@ -31,6 +31,9 @@ class RMSNorm(_RMSNormOp, inherit_compile_ops=True):
     :math:`\gamma` is a learnable affine transform parameter that
     matches the inner-most dimensions of the input tensor.
 
+    The input retains its dtype during normalization. The output uses the
+    autocast dtype when enabled, or the weight dtype otherwise.
+
     Parameters
     ----------
     normalized_shape : int or iterable of int

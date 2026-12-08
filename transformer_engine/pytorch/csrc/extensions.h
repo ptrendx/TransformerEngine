@@ -340,7 +340,7 @@ std::vector<py::object> layernorm_bwd(const at::Tensor &dz, const at::Tensor &x,
 std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, MaybeTensor bias,
                                       float eps, py::object ln_out, py::handle quantizer,
                                       DType out_dtype, const int sm_margin,
-                                      const bool zero_centered_gamma);
+                                      const bool zero_centered_gamma, const bool with_stats = true);
 
 /***************************************************************************************************
  * RMSNorm
@@ -357,7 +357,8 @@ std::vector<py::object> rmsnorm_bwd_add(const at::Tensor &dz, const at::Tensor &
 
 std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &weight, float eps,
                                     py::object ln_out, py::handle quantizer, DType otype,
-                                    const int sm_margin, const bool zero_centered_gamma);
+                                    const int sm_margin, const bool zero_centered_gamma,
+                                    const bool with_stats = true);
 
 /***************************************************************************************************
  * Memory allocation

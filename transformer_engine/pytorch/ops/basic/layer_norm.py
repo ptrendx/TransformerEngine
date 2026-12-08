@@ -260,7 +260,7 @@ class LayerNorm(BasicOperation):
     ):  # pylint: disable=unused-argument
         weight_dims = args.weight.size()
         inner_dim = math.prod(weight_dims)
-        x = maybe_dequantize(args.input_, args.dtype)
+        x = maybe_dequantize(args.input_, args.dtype if is_quantized_tensor(args.input_) else None)
         w = maybe_dequantize(args.weight, args.dtype).view((inner_dim,))
         b = maybe_dequantize(args.bias, args.dtype).view((inner_dim,))
         x_kernel = (
@@ -276,6 +276,7 @@ class LayerNorm(BasicOperation):
             TE_DType[args.dtype],
             args.sm_margin,
             args.zero_centered_gamma,
+            args.requires_grad,
         )
         out = y if len(weight_dims) == 1 else y.view(args.input_.size())
         if not args.requires_grad:
@@ -293,7 +294,7 @@ class LayerNorm(BasicOperation):
         if not args.requires_grad:
             return out, [()], ()
         saved_input = None
-        if is_quantized_tensor(x) or x.dtype != args.dtype:
+        if is_quantized_tensor(x):
             saved_input = TensorSpec(shape=x.shape, dtype=args.dtype, device=x.device)
         rows = math.prod(x.shape[: len(x.shape) - len(args.weight.shape)])
         stats = TensorSpec(shape=(rows,), dtype=torch.float32, device=x.device)
@@ -325,8 +326,10 @@ class LayerNorm(BasicOperation):
     @classmethod
     def backward_compute(cls, args: LayerNormBwdArgs, *, in_custom_op: bool = False):
         inner_dim = math.prod(args.weight.size())
-        x = maybe_dequantize(args.input_, args.dtype).view((-1, inner_dim))
-        dy = maybe_dequantize(args.grad_output, args.dtype).view(x.size())
+        x = args.input_.reshape((-1, inner_dim))
+        dy = maybe_dequantize(
+            args.grad_output, args.dtype if is_quantized_tensor(args.grad_output) else None
+        ).view(x.size())
         w = maybe_dequantize(args.weight, args.dtype).view((inner_dim,))
         dx, dw, db = layernorm_bwd(
             dy, x, args.means, args.rstdevs, w, args.sm_margin, args.zero_centered_gamma
@@ -343,7 +346,7 @@ class LayerNorm(BasicOperation):
     @classmethod
     def backward_compute_fake(cls, args: LayerNormBwdArgs):
         dy = args.grad_output
-        dx = TensorSpec(shape=dy.shape, dtype=args.dtype, device=dy.device)
+        dx = TensorSpec(shape=dy.shape, dtype=args.input_.dtype, device=dy.device)
         dparam = TensorSpec(shape=args.weight.shape, dtype=args.dtype, device=dy.device)
         return dx, [(dparam, dparam)], [()]
 

@@ -49,6 +49,7 @@ from ..utils import (
     clear_tensor_data,
     needs_quantized_gemm,
     get_nvtx_range_context,
+    torch_is_autocast_gpu_enabled,
     warn_compile_eager_fallback,
     warn_if_compile_disabled,
 )
@@ -211,6 +212,7 @@ class LayerNormMLPFwdArgs:
 
     # --- Numerical / dtype config ---
     activation_dtype: torch.dtype
+    norm_weight_dtype: torch.dtype
     fp8: bool
     fp8_calibration: bool
     backward_override: Optional[str]
@@ -529,11 +531,12 @@ def _layernorm_mlp_forward_impl(
 
     activation_func = _act_func(activation)[0]
 
-    # Cast for native AMP
-    inputmat = cast_if_needed(inputmat, activation_dtype)
-    ln_weight_cast = cast_if_needed(ln_weight, activation_dtype)
+    # Dequantize the normalization input when needed and cast parameters for AMP.
+    if isinstance(inputmat, QuantizedTensorStorage):
+        inputmat = inputmat.dequantize(dtype=activation_dtype)
+    ln_weight_cast = cast_if_needed(ln_weight, args.norm_weight_dtype)
     if ln_bias is not None:
-        ln_bias = cast_if_needed(ln_bias, activation_dtype)
+        ln_bias = cast_if_needed(ln_bias, args.norm_weight_dtype)
     if cpu_offloading:
         start_offload(inputmat)
 
@@ -596,10 +599,12 @@ def _layernorm_mlp_forward_impl(
         ln_bias,
         args.eps,
         fc1_input_quantizer if with_quantized_norm else None,
-        inputmat.dtype,
+        activation_dtype,
         args.normalization,
         args.fwd_ln_sm_margin,
         args.zero_centered_gamma,
+        # The statistics are only for the backward pass (and what saves them for it).
+        with_stats=is_grad_enabled,
     )
     ln_out_return = None
 
@@ -2088,8 +2093,8 @@ def _layernorm_mlp_forward_fake(
         if args.sequence_parallel
         else tuple(args.inp.shape[:-1])
     )
-    inputmat_aliases_inp = args.inp.dtype == args.activation_dtype
-    ln_weight_aliases = args.ln_weight.dtype == args.activation_dtype
+    inputmat_aliases_inp = not args.inp.is_quantized
+    ln_weight_aliases = args.ln_weight.dtype == args.norm_weight_dtype
 
     backwards_needs_fc1_input = args.fc1_weight_requires_grad and args.is_grad_enabled
 
@@ -2315,7 +2320,7 @@ def _layernorm_mlp_forward_fake(
         saved = (
             TensorSpec(shape=tuple(args.inp.shape), dtype=args.activation_dtype, device=device),
             TensorSpec(
-                shape=tuple(args.ln_weight.shape), dtype=args.activation_dtype, device=device
+                shape=tuple(args.ln_weight.shape), dtype=args.norm_weight_dtype, device=device
             ),
             ln_out,
             fc1_wt_save,
@@ -2381,7 +2386,7 @@ def _layernorm_mlp_backward_fake(
     if args.requires_dgrad:
         dgrad = TensorSpec(
             shape=args.inputmat.shape,
-            dtype=out_dtype,
+            dtype=args.inputmat.dtype,
             device=device,
         )
 
@@ -2571,6 +2576,9 @@ class LayerNormMLP(TransformerEngineBaseModule):
     r"""
     Applies layer normalization on the input followed by the MLP module, consisting of
     2 successive linear transformations, separated by the activation function.
+
+    The input retains its dtype during normalization. The normalized activation
+    uses the autocast dtype when enabled, or the first projection weight dtype otherwise.
 
     Parameters
     ----------
@@ -3049,7 +3057,7 @@ class LayerNormMLP(TransformerEngineBaseModule):
             if get_ub_is_fp8("fc2_fprop", FP8GlobalStateManager.is_fp8_enabled()):
                 fp8_output = True
 
-        inp = self.prepare_forward(inp, num_gemms=2)
+        inp = self.prepare_forward(inp, num_gemms=2, projection_dtype=self.fc1_weight.dtype)
 
         try:
             quantizers = (
@@ -3231,6 +3239,11 @@ class LayerNormMLP(TransformerEngineBaseModule):
                 gemm_gelu_fusion=self.gemm_gelu_fusion and not debug,
                 # numerical / dtype config
                 activation_dtype=self.activation_dtype,
+                norm_weight_dtype=(
+                    self.activation_dtype
+                    if torch_is_autocast_gpu_enabled()
+                    else self.layer_norm_weight.dtype
+                ),
                 fp8=self.fp8,
                 fp8_calibration=self.fp8_calibration,
                 backward_override=backward_override,

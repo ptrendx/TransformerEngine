@@ -4,6 +4,7 @@
 
 """RMSNorm forward with MXFP8 output from Transformer Engine's fused kernel."""
 
+import ctypes
 import os
 
 import pytest
@@ -11,12 +12,26 @@ import torch
 
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
+from transformer_engine.common import _get_shared_object_file
 from transformer_engine.pytorch import MXFP8Quantizer
 from transformer_engine.pytorch.constants import TE_DType
 
 from mxfp8_utils import swizzle_mxfp8_scale
 
 recipe_available, reason_for_no_recipe = te.is_mxfp8_available(return_reason=True)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _without_cutedsl_backend():
+    """Select the native CUDA RMSNorm + MXFP8 kernel for this suite."""
+    core = ctypes.CDLL(str(_get_shared_object_file("core")))
+    core.nvte_enable_cudnn_norm_fwd.argtypes = [ctypes.c_bool]
+    core.nvte_set_cutedsl_backend(0)
+    core.nvte_enable_cudnn_norm_fwd(False)
+    yield
+    enabled = os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "1") != "0"
+    core.nvte_set_cutedsl_backend(int(enabled))
+    core.nvte_reset_cudnn_norm_selection()
 
 
 @pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
@@ -115,7 +130,8 @@ def test_rmsnorm_fwd_mxfp8_2d_quantization(dtype):
     quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, with_2d_quantization=True)
     out, _, _ = tex.rmsnorm_fwd(x, weight, 1e-5, None, quantizer, TE_DType[dtype], 0, False)
 
-    y, _, _ = tex.rmsnorm_fwd(x, weight, 1e-5, None, None, TE_DType[dtype], 0, False)
+    # The two-step path stores the normalized values in BF16 for both input dtypes.
+    y, _, _ = tex.rmsnorm_fwd(x, weight, 1e-5, None, None, TE_DType[torch.bfloat16], 0, False)
     ref = MXFP8Quantizer(tex.DType.kFloat8E4M3, with_2d_quantization=True)(y)
     for attr in (
         "_rowwise_data",

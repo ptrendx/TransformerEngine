@@ -43,6 +43,7 @@ from ..utils import (
     nvtx_range_push,
     needs_quantized_gemm,
     get_nvtx_range_context,
+    torch_is_autocast_gpu_enabled,
     warn_compile_eager_fallback,
     warn_if_compile_disabled,
     check_gemm_dims,
@@ -152,6 +153,7 @@ class LayerNormLinearFwdArgs:
 
     # --- Numerical / dtype config ---
     activation_dtype: torch.dtype
+    norm_weight_dtype: torch.dtype
     fp8: bool
     fp8_calibration: bool
     backward_override: Optional[str]
@@ -368,12 +370,13 @@ def _layernorm_linear_forward_impl(
     assert inp_shape[-1] == in_features, "GEMM not possible"
     inputmat = inp
 
-    # Cast for native AMP
+    # Dequantize the normalization input when needed and cast parameters for AMP.
     nvtx_range_push(f"{nvtx_label}.norm_input_cast")
-    inputmat = cast_if_needed(inputmat, activation_dtype)
-    ln_weight_cast = cast_if_needed(ln_weight, activation_dtype)
+    if isinstance(inputmat, QuantizedTensorStorage):
+        inputmat = inputmat.dequantize(dtype=activation_dtype)
+    ln_weight_cast = cast_if_needed(ln_weight, args.norm_weight_dtype)
     if ln_bias is not None:
-        ln_bias = cast_if_needed(ln_bias, activation_dtype)
+        ln_bias = cast_if_needed(ln_bias, args.norm_weight_dtype)
     nvtx_range_pop(f"{nvtx_label}.norm_input_cast")
 
     if cpu_offloading:
@@ -436,10 +439,12 @@ def _layernorm_linear_forward_impl(
         ln_bias,
         args.eps,
         input_quantizer if with_quantized_norm else None,
-        inputmat.dtype,
+        activation_dtype,
         args.normalization,
         args.fwd_ln_sm_margin,
         args.zero_centered_gamma,
+        # The statistics are only for the backward pass (and what saves them for it).
+        with_stats=is_grad_enabled,
     )
     nvtx_range_pop(f"{nvtx_label}.norm")
 
@@ -1500,8 +1505,8 @@ def _layernorm_linear_forward_fake(
 
     out_features, in_features = args.weight.shape
     inp_leading = args.inp.shape[0] if len(args.inp.shape) > 1 else 1
-    inputmat_aliases_inp = args.inp.dtype == args.activation_dtype
-    ln_weight_aliases = args.ln_weight.dtype == args.activation_dtype
+    inputmat_aliases_inp = not args.inp.is_quantized
+    ln_weight_aliases = args.ln_weight.dtype == args.norm_weight_dtype
 
     # Norm output quantizer usage -- mirrors the impl; the ln_out spec must be
     # taken now, before the later rowwise-only usage for the all-gather.
@@ -1695,7 +1700,7 @@ def _layernorm_linear_forward_fake(
                 None
                 if ln_weight_aliases
                 else TensorSpec(
-                    shape=tuple(args.ln_weight.shape), dtype=args.activation_dtype, device=device
+                    shape=tuple(args.ln_weight.shape), dtype=args.norm_weight_dtype, device=device
                 )
             ),
             None if ln_out_alias is not None else ln_out_to_save,
@@ -1738,7 +1743,7 @@ def _layernorm_linear_backward_fake(
     if args.requires_dgrad:
         dgrad = TensorSpec(
             shape=args.inputmat.shape,
-            dtype=out_dtype,
+            dtype=args.inputmat.dtype,
             device=device,
         )
 
@@ -1891,6 +1896,9 @@ def _layernorm_linear_eager(
 class LayerNormLinear(TransformerEngineBaseModule):
     r"""
     Applies layer normalization followed by linear transformation to the incoming data.
+
+    The input retains its dtype during normalization. The normalized activation
+    uses the autocast dtype when enabled, or the projection weight dtype otherwise.
 
     Parameters
     ----------
@@ -2405,9 +2413,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
             if get_ub_is_fp8(self.ub_name + "_dgrad", FP8GlobalStateManager.is_fp8_enabled()):
                 fp8_grad = True
 
-        inp = self.prepare_forward(
-            inp, allow_non_contiguous=False  # removed .contiguous from inside the layer
-        )
+        inp = self.prepare_forward(inp, projection_dtype=getattr(self, self.weight_names[0]).dtype)
 
         try:
             # Get concatenated weight and bias tensors
@@ -2540,6 +2546,11 @@ class LayerNormLinear(TransformerEngineBaseModule):
                 return_layernorm_output_gathered=self.return_layernorm_output_gathered,
                 # numerical / dtype config
                 activation_dtype=self.activation_dtype,
+                norm_weight_dtype=(
+                    self.activation_dtype
+                    if torch_is_autocast_gpu_enabled()
+                    else self.layer_norm_weight.dtype
+                ),
                 fp8=self.fp8,
                 fp8_calibration=self.fp8_calibration,
                 backward_override=backward_override,

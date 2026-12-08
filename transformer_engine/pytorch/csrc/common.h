@@ -135,6 +135,20 @@ class Quantizer {
   virtual void quantize(const TensorWrapper& input, TensorWrapper& out,
                         const std::optional<TensorWrapper>& noop_flag = std::nullopt) = 0;
 
+  /*! @brief Buffers that a quantization config refers to */
+  struct QuantizationConfigBuffers {
+    at::Tensor rng_state;
+    TensorWrapper rng_state_nvte;
+  };
+
+  /*! @brief Set the options of the quantization in a config for nvte_quantize_v2, which
+   *  quantizes like quantize() does without the steps around it (amax reduction, random
+   *  Hadamard transform). The buffers that the config refers to are kept in `buffers`, which
+   *  must outlive its use.
+   */
+  virtual void get_quantization_config(QuantizationConfigWrapper& config,
+                                       QuantizationConfigBuffers& buffers) const {}
+
   virtual ~Quantizer() = default;
 
   DType dtype = DType::kNumTypes;
@@ -251,6 +265,9 @@ class Float8CurrentScalingQuantizer : public Quantizer {
   void quantize(const TensorWrapper& input, TensorWrapper& out,
                 const std::optional<TensorWrapper>& noop_flag = std::nullopt) override;
 
+  void get_quantization_config(QuantizationConfigWrapper& config,
+                               QuantizationConfigBuffers& buffers) const override;
+
   /*! @brief Quantize to FP8, skipping local amax computation
    *
    * The provided amax tensor is assumed to already hold the local
@@ -307,6 +324,9 @@ class Float8BlockQuantizer : public Quantizer {
   void quantize(const TensorWrapper& input, TensorWrapper& out,
                 const std::optional<TensorWrapper>& noop_flag = std::nullopt) override;
 
+  void get_quantization_config(QuantizationConfigWrapper& config,
+                               QuantizationConfigBuffers& buffers) const override;
+
   std::vector<size_t> get_scale_shape(const std::vector<size_t>& shape, bool columnwise) const;
 };
 
@@ -335,6 +355,9 @@ class MXFP8Quantizer : public Quantizer {
 
   void quantize(const TensorWrapper& input, TensorWrapper& out,
                 const std::optional<TensorWrapper>& noop_flag = std::nullopt) override;
+
+  void get_quantization_config(QuantizationConfigWrapper& config,
+                               QuantizationConfigBuffers& buffers) const override;
 
   std::vector<size_t> get_scale_shape(const std::vector<size_t>& shape, bool columnwise) const;
 };
@@ -395,6 +418,9 @@ class NVFP4Quantizer : public Quantizer {
 
   void quantize(const TensorWrapper& input, TensorWrapper& out,
                 const std::optional<TensorWrapper>& noop_flag = std::nullopt) override;
+
+  void get_quantization_config(QuantizationConfigWrapper& config,
+                               QuantizationConfigBuffers& buffers) const override;
   void quantize_impl(const TensorWrapper& input, TensorWrapper& out,
                      const std::optional<TensorWrapper>& noop_flag, bool compute_amax);
 
