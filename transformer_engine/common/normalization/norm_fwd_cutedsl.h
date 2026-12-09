@@ -328,8 +328,8 @@ inline std::optional<NormFwdConfig> make_norm_fwd_cutedsl_config(
   if (config.variant == normalization::NormFwdVariant::kDefault &&
       (config.format == NormOutputFormat::kHighPrecision ||
        config.format == NormOutputFormat::kFP8Delayed)) {
-    config.variant = normalization::gb200_fwd_variant(norm, x, gamma, z, multiprocessorCount,
-                                                      zero_centered_gamma);
+    config.variant = normalization::bf16_fwd_variant(norm, x, gamma, z, multiprocessorCount,
+                                                     zero_centered_gamma);
   }
   return config;
 }

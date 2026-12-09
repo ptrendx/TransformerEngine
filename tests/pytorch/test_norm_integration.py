@@ -797,12 +797,16 @@ def test_persistent_rmsnorm_fwd_graph(kind):
 def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin):
     """Check single-launch row tails and the mixed-input layout on either side of its cutoff."""
     arch = torch.cuda.get_device_capability()
-    if arch not in ((10, 0), (10, 7)) or (mixed_input and arch != (10, 7)) or not cutedsl_enabled:
+    if margin:
+        gb200 = (
+            arch == (10, 0)
+            and torch.cuda.get_device_properties("cuda").multi_processor_count == 152
+        )
+        supported = gb200 or arch in ((10, 3), (10, 7))
+    else:
+        supported = arch == (10, 7) or (arch == (10, 0) and not mixed_input)
+    if not supported or not cutedsl_enabled:
         pytest.skip("This CuTeDSL forward layout is unavailable")
-    if margin and (
-        arch != (10, 0) or torch.cuda.get_device_properties("cuda").multi_processor_count != 152
-    ):
-        pytest.skip("The independent-warp persistent layout requires GB200")
     if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
         pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
     from cuda.bindings import driver  # pylint: disable=import-outside-toplevel
@@ -852,8 +856,8 @@ def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin):
                 assert status == driver.CUresult.CUDA_SUCCESS
                 if node_type == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
                     kernels += 1
-                    if mixed_input:
+                    if mixed_input or margin:
                         status, params = driver.cuGraphKernelNodeGetParams(node)
                         assert status == driver.CUresult.CUDA_SUCCESS
-                        assert params.blockDimX == (128 if rows < cutoff else 256)
+                        assert params.blockDimX == (256 if mixed_input and rows >= cutoff else 128)
             assert kernels == 1, f"{norm} with {rows} rows captured {kernels} kernel launches"

@@ -78,8 +78,8 @@ enum class NormFwdVariant : uint8_t {
   kIndependentWarpRows,
 };
 
-NormFwdVariant gb200_fwd_variant(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma,
-                                 const Tensor &z, int available_sms, bool zero_centered_gamma);
+NormFwdVariant bf16_fwd_variant(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma,
+                                const Tensor &z, int available_sms, bool zero_centered_gamma);
 
 enum class NormBwdVariant { kDefault, kSplitGradients, kTwoGrid, kResident };
 

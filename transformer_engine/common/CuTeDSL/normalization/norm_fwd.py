@@ -736,7 +736,7 @@ def get_norm_fwd_function_v2(
                 kernel = NormFwdKernel(cfg, sm_arch)
             elif selection == NormFwdVariant.EIGHT_WARP_ROW:
                 kernel = NormFwdKernel(cfg, sm_arch, NormFwdLayout(1, 1, 8, 1))
-                kernel.PREFETCH_PARAMS = sm_arch == 100
+                kernel.PREFETCH_PARAMS = cfg.ROW_LOOP
             elif selection == NormFwdVariant.INDEPENDENT_WARP_ROWS:
                 layout, row_warps = _narrow_hp_layout(cfg)
                 kernel = NormFwdKernel(cfg, sm_arch, layout, row_warps=row_warps)
