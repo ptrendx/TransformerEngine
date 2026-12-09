@@ -75,6 +75,7 @@ class NormFwdVariant(IntEnum):
     TMA4 = 4
     TMA8 = 5
     EIGHT_WARP_ROW = 6
+    INDEPENDENT_WARP_ROWS = 7
 
 
 def _narrow_layout(cfg: NormFwdConfig, sm_arch: Optional[int], layout: NormFwdLayout):
@@ -102,6 +103,10 @@ def _narrow_layout(cfg: NormFwdConfig, sm_arch: Optional[int], layout: NormFwdLa
     max_cols = 1024 if cfg.ITYPE is Float32 else 1536
     if not 128 <= cfg.N <= max_cols or (cfg.N > 640 and cfg.N % 128):
         return None
+    return _narrow_hp_layout(cfg)
+
+
+def _narrow_hp_layout(cfg: NormFwdConfig):
     row_lanes = 2 if math.ceil(cfg.N / 128) % 2 else 1
     # More rows per thread reuse gamma and beta for narrow inputs. Keep fewer rows in
     # registers as their width grows.
@@ -378,7 +383,7 @@ class NormFwdKernel(
         if (
             not supports_occupancy
             or not cfg.ROW_LOOP
-            or self.K != 1
+            or (self.K, self.ROW_WARPS) != (1, 1)
             or cfg.WTYPE is not cutlass.BFloat16
             or cfg.ZERO_CENTERED_GAMMA
         ):
@@ -448,8 +453,7 @@ class NormFwdKernel(
         num_blocks = self._num_blocks(M)
         tensors = (mX, mGamma, mBeta, mZRow, mSRow, mZCol, mSCol, mMu, mRsigma, mAmax, epsilon)
         if cutlass.const_expr(self.ROW_LOOP):
-            # A grid of at most CTAS_PER_SM CTAs per available SM, looping over all row blocks
-            # (with row masks).
+            # Each CTA loops over row blocks and masks the final partial block.
             grid_x = self._persistent_grid(num_blocks, sm_count, stats_ctas_per_sm)
             self._launch(tensors, stream, grid_x, Int32(0), True, False)
             if cutlass.const_expr(self.TWO_PASS):
@@ -482,7 +486,9 @@ class NormFwdKernel(
     @cute.jit
     def _persistent_grid(self, num_blocks, sm_count, ctas_per_sm):
         if cutlass.const_expr(not self.TUNE_PERSISTENT_GRID):
-            ctas_per_sm = Int32(self.CTAS_PER_SM)
+            # Independent warps can queue eight CTAs per available SM without forcing all
+            # eight to be resident, which would halve the registers available per thread.
+            ctas_per_sm = Int32(8 if self.ROW_WARPS > 1 else self.CTAS_PER_SM)
         elif ctas_per_sm <= 0:
             ctas_per_sm = Int32(self.CTAS_PER_SM)
         grid_x = sm_count * ctas_per_sm // self.K
@@ -730,6 +736,10 @@ def get_norm_fwd_function_v2(
                 kernel = NormFwdKernel(cfg, sm_arch)
             elif selection == NormFwdVariant.EIGHT_WARP_ROW:
                 kernel = NormFwdKernel(cfg, sm_arch, NormFwdLayout(1, 1, 8, 1))
+                kernel.PREFETCH_PARAMS = sm_arch == 100
+            elif selection == NormFwdVariant.INDEPENDENT_WARP_ROWS:
+                layout, row_warps = _narrow_hp_layout(cfg)
+                kernel = NormFwdKernel(cfg, sm_arch, layout, row_warps=row_warps)
             elif selection in (NormFwdVariant.TMA4, NormFwdVariant.TMA8):
                 from .norm_fwd_rms_tma import RmsTmaNormFwdKernel
 

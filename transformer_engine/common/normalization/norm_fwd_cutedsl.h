@@ -293,8 +293,6 @@ inline std::optional<NormFwdConfig> make_norm_fwd_cutedsl_config(
     if (z.scale.dptr != nullptr) {
       config.format = NormOutputFormat::kFP8Delayed;
       config.with_amax = z.amax.dptr != nullptr;
-      config.variant = normalization::gb200_delayed_fp8_variant(
-          norm, x, gamma, z, multiprocessorCount, zero_centered_gamma);
     } else if (normalization::is_fp8_current_scaling(z)) {
       config.format = NormOutputFormat::kFP8Current;
       config.with_amax = true;
@@ -326,6 +324,12 @@ inline std::optional<NormFwdConfig> make_norm_fwd_cutedsl_config(
       (config.format == NormOutputFormat::kMXFP8 || config.format == NormOutputFormat::kNVFP4)) {
     *reason = "MXFP8 and NVFP4 outputs require compute capability 10.0 or newer.";
     return std::nullopt;
+  }
+  if (config.variant == normalization::NormFwdVariant::kDefault &&
+      (config.format == NormOutputFormat::kHighPrecision ||
+       config.format == NormOutputFormat::kFP8Delayed)) {
+    config.variant = normalization::gb200_fwd_variant(norm, x, gamma, z, multiprocessorCount,
+                                                      zero_centered_gamma);
   }
   return config;
 }

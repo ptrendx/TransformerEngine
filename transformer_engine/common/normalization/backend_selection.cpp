@@ -450,11 +450,10 @@ std::vector<NormRoute> norm_fwd_routes(NVTE_Norm_Type norm, const Tensor &x, con
         rows <= 128 && cols >= 768 && cols <= 9216 && x.data.dtype == DType::kBFloat16 &&
         gamma.data.dtype == DType::kBFloat16 && z.data.dtype == DType::kBFloat16 &&
         cuda::sm_arch() == 100 && cuda::sm_count() == 152;
-    const bool cutedsl_first =
-        !cutedsl || (short_bf16_layernorm && cols % 8 == 0) ||
-        cutedsl_preferred(c, zero_centered_gamma) ||
-        gb200_delayed_fp8_variant(norm, x, gamma, z, multiprocessorCount, zero_centered_gamma) !=
-            NormFwdVariant::kDefault;
+    const bool cutedsl_first = !cutedsl || (short_bf16_layernorm && cols % 8 == 0) ||
+                               cutedsl_preferred(c, zero_centered_gamma) ||
+                               gb200_fwd_variant(norm, x, gamma, z, multiprocessorCount,
+                                                 zero_centered_gamma) != NormFwdVariant::kDefault;
     if (!short_bf16_layernorm && cudnn_preferred(c)) {
       routes =
           cutedsl_first
@@ -471,21 +470,30 @@ std::vector<NormRoute> norm_fwd_routes(NVTE_Norm_Type norm, const Tensor &x, con
                          zero_centered_gamma && gamma.data.dtype != DType::kFloat32);
 }
 
-// Backend selection and the compilation key must agree on the variant. Wide layouts split
-// each row into complete cluster tiles.
-NormFwdVariant gb200_delayed_fp8_variant(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma,
-                                         const Tensor &z, int available_sms,
-                                         bool zero_centered_gamma) {
+// Backend selection and the compilation key use the same shape and SM-margin rules.
+NormFwdVariant gb200_fwd_variant(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma,
+                                 const Tensor &z, int available_sms, bool zero_centered_gamma) {
   using V = NormFwdVariant;
   if (x.data.dtype != DType::kBFloat16 || gamma.data.dtype != DType::kBFloat16 ||
-      z.data.dtype != DType::kFloat8E4M3 || z.scaling_mode != NVTE_DELAYED_TENSOR_SCALING ||
-      !z.has_data() || z.has_columnwise_data() || z.with_gemm_swizzled_scales ||
-      z.scale.dptr == nullptr || z.scale_inv.dptr == nullptr || z.amax.dptr == nullptr ||
-      zero_centered_gamma || cuda::sm_arch() != 100 || cuda::sm_count() != 152 ||
-      (available_sms > 0 && available_sms != 152)) {
+      z.scaling_mode != NVTE_DELAYED_TENSOR_SCALING || !z.has_data() || z.has_columnwise_data() ||
+      z.with_gemm_swizzled_scales || zero_centered_gamma || cuda::sm_arch() != 100 ||
+      cuda::sm_count() != 152) {
     return V::kDefault;
   }
   const auto [m, n] = x.flat_2d_dims();
+  if (z.data.dtype == DType::kBFloat16) {
+    if (!reserves_sms(available_sms) || z.amax.dptr != nullptr || n % 128 != 0) {
+      return V::kDefault;
+    }
+    if (m >= 1 && m <= 128 && n >= 1280 && n <= 7808) return V::kEightWarpRow;
+    if (m >= 4095 && m <= 17309 && n >= 256 && n <= 1024) return V::kIndependentWarpRows;
+    return V::kDefault;
+  }
+  if (z.data.dtype != DType::kFloat8E4M3 || z.scale.dptr == nullptr ||
+      z.scale_inv.dptr == nullptr || z.amax.dptr == nullptr ||
+      (available_sms > 0 && available_sms != 152)) {
+    return V::kDefault;
+  }
   if (m == 0 || m > 8193 || n < 49152 || n > 196608 || n % 8192 != 0) {
     return V::kDefault;
   }

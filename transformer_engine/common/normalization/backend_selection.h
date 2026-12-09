@@ -75,11 +75,11 @@ enum class NormFwdVariant : uint8_t {
   kTma4,
   kTma8,
   kEightWarpRow,
+  kIndependentWarpRows,
 };
 
-NormFwdVariant gb200_delayed_fp8_variant(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma,
-                                         const Tensor &z, int available_sms,
-                                         bool zero_centered_gamma);
+NormFwdVariant gb200_fwd_variant(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma,
+                                 const Tensor &z, int available_sms, bool zero_centered_gamma);
 
 enum class NormBwdVariant { kDefault, kSplitGradients, kTwoGrid, kResident };
 

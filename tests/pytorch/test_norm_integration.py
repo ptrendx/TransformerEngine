@@ -789,12 +789,20 @@ def test_persistent_rmsnorm_fwd_graph(kind):
 
 
 @pytest.mark.parametrize("norm", NORMS)
-@pytest.mark.parametrize("mixed_input", [False, True], ids=["bf16", "fp32_to_bf16"])
-def test_bf16_forward_partial_row_block_graph(norm, mixed_input):
+@pytest.mark.parametrize(
+    "mixed_input,margin",
+    [(False, 0), (False, 64), (True, 0)],
+    ids=["bf16", "bf16_margin", "fp32_to_bf16"],
+)
+def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin):
     """Check single-launch row tails and the mixed-input layout on either side of its cutoff."""
     arch = torch.cuda.get_device_capability()
     if arch not in ((10, 0), (10, 7)) or (mixed_input and arch != (10, 7)) or not cutedsl_enabled:
         pytest.skip("This CuTeDSL forward layout is unavailable")
+    if margin and (
+        arch != (10, 0) or torch.cuda.get_device_properties("cuda").multi_processor_count != 152
+    ):
+        pytest.skip("The independent-warp persistent layout requires GB200")
     if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
         pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
     from cuda.bindings import driver  # pylint: disable=import-outside-toplevel
@@ -813,7 +821,7 @@ def test_bf16_forward_partial_row_block_graph(norm, mixed_input):
         beta = beta.bfloat16()
 
     def forward(rows):
-        args = (EPS, None, None, tex.DType.kBFloat16, 0, False)
+        args = (EPS, None, None, tex.DType.kBFloat16, margin, False)
         if norm == "layernorm":
             return tex.layernorm_fwd(x[:rows], gamma, beta, *args)
         return tex.rmsnorm_fwd(x[:rows], gamma, *args)
