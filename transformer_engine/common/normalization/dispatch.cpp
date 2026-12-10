@@ -239,7 +239,8 @@ void norm_bwd_dispatch(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, const Tensor 
       x.data.dptr, gamma.data.dptr, rsigma.data.dptr, dx->data.dptr, dz.data.dptr,
       dgamma->data.dptr, mu != nullptr ? mu->data.dptr : nullptr,
       dbeta != nullptr ? dbeta->data.dptr : nullptr, add != nullptr ? add->data.dptr : nullptr);
-  const auto variant = norm_bwd_variant(norm, stage, x, gamma, dz, multiprocessorCount, is_aligned);
+  const auto variant = norm_bwd_variant(norm, stage, x, gamma, dz, multiprocessorCount, is_aligned,
+                                        zero_centered_gamma);
   const bool alignment_unknown =
       query && (dz.data.dptr == nullptr || x.data.dptr == nullptr || gamma.data.dptr == nullptr ||
                 rsigma.data.dptr == nullptr || dx->data.dptr == nullptr ||

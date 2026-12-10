@@ -83,18 +83,25 @@ class NormFwdVariant(IntEnum):
 
 
 def _narrow_layout(cfg: NormFwdConfig, sm_arch: Optional[int], layout: NormFwdLayout):
-    """Choose independent warp rows for a CTA of narrow rows on SM100."""
-    if sm_arch != 100 or cfg.ROW_LOOP:
+    """Choose independent warp rows for CTAs that process narrow rows."""
+    if sm_arch not in (100, 107) or cfg.ROW_LOOP:
         return None
     if (
         cfg.FMT == "fp8_current"
         and cfg.ITYPE is cfg.WTYPE is cutlass.BFloat16
         and cfg.OTYPE is cutlass.Float8E4M3FN
-        and 256 <= cfg.N <= 1024
+        and (sm_arch == 100 or not cfg.ZERO_CENTERED_GAMMA)
+        and (256 if sm_arch == 100 else 384) <= cfg.N <= 1024
     ):
         rows_per_warp = 4 if cfg.N <= 512 else 2
         row_warps = 8 if cfg.N == 256 or (cfg.N == 1024 and not cfg.IS_LAYERNORM) else 4
         return NormFwdLayout(layout.tr, rows_per_warp // layout.tr, 1, 1), row_warps
+    if sm_arch == 107 and (
+        cfg.ZERO_CENTERED_GAMMA
+        or cfg.ITYPE is not cutlass.BFloat16
+        or not (384 <= cfg.N <= 640 or 1280 <= cfg.N <= 1408)
+    ):
+        return None
     if cfg.FMT != "high_precision" or cfg.WITH_AMAX:
         return None
     if (
@@ -147,6 +154,15 @@ class NormFwdKernel(
         tuning_arch = 100 if sm_arch == 103 else sm_arch
         if sm_arch is not None and sm_arch < 89 and cfg.FMT in ("fp8_delayed", "fp8_current"):
             raise ValueError("tensor-scaled FP8 output requires compute capability 8.9 or newer")
+        rubin_hp = (
+            sm_arch == 107
+            and cfg.FMT == "high_precision"
+            and cfg.ITYPE in (cutlass.BFloat16, Float32)
+            and cfg.WTYPE is cfg.OTYPE is cutlass.BFloat16
+            and not (cfg.WITH_AMAX or cfg.ZERO_CENTERED_GAMMA)
+        )
+        rubin_prefetch = rubin_hp and (384 <= cfg.N <= 640 or 4096 <= cfg.N <= 8320)
+        prefetch_arch = 100 if rubin_prefetch else tuning_arch
         self.LN = cfg.IS_LAYERNORM
         # The register fragments of gamma and beta of the row block being traced, if prefetched
         # (see _prefetch_params).
@@ -198,8 +214,9 @@ class NormFwdKernel(
         default_layout = layout is None
         layout_min_ctas = 0
         if default_layout:
+            layout_arch = 100 if rubin_hp and cfg.ROW_LOOP and 7168 < cfg.N <= 8192 else tuning_arch
             layout, layout_min_ctas = choose_layout(
-                cfg.FMT, cfg.COLWISE, cfg.N, cfg.NORM, tuning_arch, cfg.INPUT_BYTES
+                cfg.FMT, cfg.COLWISE, cfg.N, cfg.NORM, layout_arch, cfg.INPUT_BYTES
             )
         tr, rpt, w, k = layout
         if not self.CLUSTER_LAUNCH and k != 1:
@@ -273,6 +290,7 @@ class NormFwdKernel(
             and tuning_arch >= SM107_TUNED_FROM_ARCH
             and cfg.FMT == "fp8_delayed"
             and not self.STREAM
+            and not async_row_sums
             and cfg.N > 12288
         ):
             self.MIN_CTAS_PER_SM = 2 if input_fragment_bytes > INPUT_BYTES_PER_THREAD // 2 else 3
@@ -313,25 +331,29 @@ class NormFwdKernel(
             )
             self.WIDE.MIN_CTAS_PER_SM = self.MIN_CTAS_PER_SM
         # The kernels launched for few rows (WIDE, FEW_ROWS) prefetch gamma and beta.
-        self.PREFETCH_PARAMS = few_rows and prefetch_params(tuning_arch, self)
+        self.PREFETCH_PARAMS = few_rows and prefetch_params(prefetch_arch, self)
         # FEW_ROWS: where gamma and beta would be prefetched and there is no WIDE kernel, the
         # same layout is also compiled with the prefetch, which __call__ launches for grids of at
         # most FEW_ROWS_CTAS_PER_SM CTAs per available SM.
         self.FEW_ROWS = None
-        if (
-            default_layout
-            and self.WIDE is None
-            and not few_rows
-            and prefetch_params(tuning_arch, self)
-        ):
-            self.FEW_ROWS = NormFwdKernel(cfg, sm_arch, layout, few_rows=True)
-            self.FEW_ROWS.MIN_CTAS_PER_SM = self.MIN_CTAS_PER_SM
+        if default_layout and self.WIDE is None and not (few_rows or cfg.ROW_LOOP):
+            few_rows_layout = layout
+            if rubin_hp and 7168 < cfg.N <= 8192:
+                # Use more warps per row so prefetching the affine parameters fits in registers.
+                few_rows_layout, _ = choose_layout(
+                    cfg.FMT, cfg.COLWISE, cfg.N, cfg.NORM, 100, cfg.INPUT_BYTES
+                )
+            if few_rows_layout != layout or prefetch_params(prefetch_arch, self):
+                self.FEW_ROWS = NormFwdKernel(cfg, sm_arch, few_rows_layout, few_rows=True)
+                self.FEW_ROWS.MIN_CTAS_PER_SM = self.MIN_CTAS_PER_SM
 
         if default_layout and (small_n := _narrow_layout(cfg, tuning_arch, layout)) is not None:
             small_layout, row_warps = small_n
             # Partial column iterations of ordinary normalization need more rows to pay off.
             self.SMALL_N_MIN_ROWS = (
-                16384 if not self.TWO_PASS and cfg.N > 384 and cfg.N % 128 else 4096
+                16384
+                if not self.TWO_PASS and cfg.N > 384 and cfg.N % 128
+                else (8192 if sm_arch == 107 and cfg.N >= 1280 else 4096)
             )
             self.SMALL_N = NormFwdKernel(cfg, sm_arch, layout=small_layout, row_warps=row_warps)
         self.TUNE_PERSISTENT_GRID = self.tunes_persistent_grid(tuning_arch)
@@ -486,8 +508,9 @@ class NormFwdKernel(
             else:
                 self._launch_blocks(tensors, stream, M, num_blocks)
         elif cutlass.const_expr(self.FEW_ROWS is not None):
-            if num_blocks * self.K <= sm_count * FEW_ROWS_CTAS_PER_SM:
-                self.FEW_ROWS._launch_blocks(tensors, stream, M, num_blocks)
+            few_blocks = self.FEW_ROWS._num_blocks(M)
+            if few_blocks * self.FEW_ROWS.K <= sm_count * FEW_ROWS_CTAS_PER_SM:
+                self.FEW_ROWS._launch_blocks(tensors, stream, M, few_blocks)
             else:
                 self._launch_many_rows(tensors, stream, M, num_blocks, sm_count)
         else:

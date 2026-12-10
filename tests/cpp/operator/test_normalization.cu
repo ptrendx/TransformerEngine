@@ -700,11 +700,13 @@ TEST(NormPlanCacheTest, NativeBackwardWorkspaceTracksAvailableSms) {
 
 TEST(NormDTypeTest, WideBf16LayerNormBackwardMetadataQueryWithUnalignedDx) {
   const int arch = getDeviceComputeCapability();
-  if (!cutedsl_backend_enabled() || (arch != 100 && arch != 103)) {
-    GTEST_SKIP() << "This case exercises the wide BF16 CuTeDSL LayerNorm route on SM100 or SM103";
+  if (!cutedsl_backend_enabled() || (arch != 100 && arch != 103 && arch != 107)) {
+    GTEST_SKIP()
+        << "This case exercises the wide BF16 CuTeDSL LayerNorm route on SM100, SM103 or SM107";
   }
   const CudnnNormSelection cudnn_selection(CudnnUse::kDisabled);
-  constexpr size_t rows = 8, cols = 131080;
+  const size_t rows = arch == 107 ? 128 : 8;
+  const size_t cols = arch == 107 ? 49152 : 131080;
   const std::vector<size_t> shape{rows, cols};
   const std::vector<size_t> weight_shape{cols};
   constexpr auto dtype = DType::kBFloat16;

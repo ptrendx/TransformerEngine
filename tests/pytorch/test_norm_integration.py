@@ -592,6 +592,20 @@ def test_modules_request_statistics_only_for_backward(kind, norm, fp8, monkeypat
         assert all(call == (True, True) for call in calls_params), calls_params
 
 
+def test_rubin_rmsnorm_current_fp8_varied_rows():
+    """Reuse one compiled width on either side of the independent-row threshold."""
+    if torch.cuda.get_device_capability() != (10, 7) or not cutedsl_enabled:
+        pytest.skip("Requires CuTeDSL normalization on SM107")
+    with cudnn_norm_fwd(False):
+        for rows in (4094, 4097, 4094):
+            x, gamma, _ = make_inputs("rmsnorm", rows, 512)
+            expected_rsigma = torch.rsqrt(x.float().square().mean(dim=-1) + EPS)
+            expected = x.float() * expected_rsigma[:, None] * gamma.float()
+            out, _, rsigma = norm_fwd("rmsnorm", x, gamma, None, make_quantizer("fp8_current_row"))
+            torch.testing.assert_close(rsigma, expected_rsigma, rtol=1e-5, atol=1e-6)
+            assert relative_error(out.dequantize(dtype=torch.float32), expected) < 0.035
+
+
 @contextlib.contextmanager
 def allow_cutedsl_fallback(expected):
     """Exercise a known fallback when the strict CuTeDSL diagnostic would stop dispatch."""
@@ -836,14 +850,14 @@ def test_persistent_rmsnorm_fwd_graph(kind):
 
 @pytest.mark.parametrize("norm", NORMS)
 @pytest.mark.parametrize(
-    "mixed_input,margin",
-    [(False, 0), (False, 64), (True, 0)],
-    ids=["bf16", "bf16_margin", "fp32_to_bf16"],
+    "mixed_input,margin,short_grid",
+    [(False, 0, False), (False, 64, False), (True, 0, False), (False, 0, True)],
+    ids=["bf16", "bf16_margin", "fp32_to_bf16", "bf16_short_grid"],
 )
-def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin):
-    """Check single-launch row tails and the mixed-input layout on either side of its cutoff."""
+def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin, short_grid):
+    """Check single-launch row tails and the warp layout on either side of its cutoff."""
     arch = torch.cuda.get_device_capability()
-    supported = arch == (10, 7) or (arch in ((10, 0), (10, 3)) and not mixed_input)
+    supported = arch == (10, 7) or (arch in ((10, 0), (10, 3)) and not (mixed_input or short_grid))
     if not supported or not cutedsl_enabled:
         pytest.skip("This CuTeDSL forward layout is unavailable")
     if margin >= torch.cuda.get_device_properties("cuda").multi_processor_count:
@@ -852,8 +866,9 @@ def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin):
         pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
     from cuda.bindings import driver  # pylint: disable=import-outside-toplevel
 
-    if mixed_input:
-        cutoff = 8 * torch.cuda.get_device_properties("cuda").multi_processor_count
+    if mixed_input or short_grid:
+        sm_count = torch.cuda.get_device_properties("cuda").multi_processor_count
+        cutoff = (8 if mixed_input else 2) * sm_count
         row_counts = (cutoff - 1, cutoff, cutoff + 1)
         cols = 8192
     else:
@@ -897,8 +912,11 @@ def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin):
                 assert status == driver.CUresult.CUDA_SUCCESS
                 if node_type == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
                     kernels += 1
-                    if mixed_input or margin:
+                    if mixed_input or margin or short_grid:
                         status, params = driver.cuGraphKernelNodeGetParams(node)
                         assert status == driver.CUresult.CUDA_SUCCESS
-                        assert params.blockDimX == (256 if mixed_input and rows >= cutoff else 128)
+                        eight_warps = (mixed_input and rows >= cutoff) or (
+                            short_grid and rows <= cutoff
+                        )
+                        assert params.blockDimX == (256 if eight_warps else 128)
             assert kernels == 1, f"{norm} with {rows} rows captured {kernels} kernel launches"

@@ -65,7 +65,7 @@ enum class NormBwdVariant { kDefault, kSplitGradients, kTwoGrid, kResident };
 
 NormBwdVariant norm_bwd_variant(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, const Tensor &x,
                                 const Tensor &gamma, const Tensor &dz, int multiprocessorCount,
-                                bool aligned);
+                                bool aligned, bool zero_centered_gamma);
 
 // The routes of a backward (stage Backward or BackwardAdd), in the order in which they are tried.
 std::vector<NormRoute> norm_bwd_routes(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, const Tensor &x,

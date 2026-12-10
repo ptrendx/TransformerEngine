@@ -30,6 +30,7 @@ struct NormCase {
   DType wtype;        // weight type
   bool reserved_sms;  // the call may use fewer SMs than the device has (SM margin)
   DType otype;        // forward output or backward incoming gradient type
+  bool zero_centered_gamma;
 };
 
 // Forward rules apply only to RMSNorm. LayerNorm forward has a fixed backend order.
@@ -68,14 +69,16 @@ struct Rule {
   NVTE_Norm_Type norm = NVTE_Norm_Type::LayerNorm;
   size_t min_rows = 0, max_rows = kAnySize;
   size_t min_cols = 0, max_cols = kAnySize;
+  size_t rows_multiple_of = 0;
+  bool standard_gamma = false;
   size_t cols_not_multiple_of = 0;  // the hidden size is not a multiple of this
   size_t cols_multiple_of = 0;      // the hidden size is a multiple of this
   Flag swizzled = Flag::kAny;       // MXFP8 scales in the GEMM-swizzled layout
   Flag mixed_types = Flag::kAny;    // the input type differs from the weight type
   Flag reserved_sms = Flag::kAny;   // fewer SMs than the device has (SM margin)
   Flag fp32_input = Flag::kAny;     // the input is FP32
-  // Output type of a forward with BF16 input, weights and normalized values.
-  DType output_from_bf16 = DType::kNumTypes;
+  // The affine parameters are BF16 with the specified output or incoming gradient type.
+  DType bf16_weight_output = DType::kNumTypes;
   int min_sm_arch = 0, max_sm_arch = 1 << 30;
 
   Rule &only(unsigned f) {
@@ -96,6 +99,14 @@ struct Rule {
     min_cols = lo;
     max_cols = hi;
     return *this;
+  }
+  Rule &rows_multiple(size_t k) {
+    rows_multiple_of = k;
+    return *this;
+  }
+  Rule &rubin() {
+    standard_gamma = true;
+    return sm_archs(107, 107);
   }
   Rule &cols_not_multiple(size_t k) {
     cols_not_multiple_of = k;
@@ -121,8 +132,9 @@ struct Rule {
     fp32_input = b ? Flag::kYes : Flag::kNo;
     return *this;
   }
-  Rule &bf16_to(DType output) {
-    output_from_bf16 = output;
+  Rule &bf16_to(DType output) { return bf16_weights_to(output).fp32(false).mixed(false); }
+  Rule &bf16_weights_to(DType output) {
+    bf16_weight_output = output;
     return *this;
   }
   Rule &sm_archs(int lo, int hi) {
@@ -132,15 +144,16 @@ struct Rule {
   }
 
   bool matches(const NormCase &c, int sm_arch) const {
-    if (output_from_bf16 != DType::kNumTypes &&
-        (c.itype != DType::kBFloat16 || c.wtype != DType::kBFloat16 ||
-         c.otype != output_from_bf16)) {
+    if (bf16_weight_output != DType::kNumTypes &&
+        (c.wtype != DType::kBFloat16 || c.otype != bf16_weight_output)) {
       return false;
     }
     return stage == c.stage && sm_arch >= min_sm_arch && sm_arch <= max_sm_arch &&
            (c.stage != NVTE_Norm_Stage::Forward || (formats & format_bit(c.format)) != 0) &&
-           (any_norm || norm == c.norm) && c.rows >= min_rows && c.rows <= max_rows &&
-           c.cols >= min_cols && c.cols <= max_cols &&
+           (any_norm || norm == c.norm) && (!standard_gamma || !c.zero_centered_gamma) &&
+           c.rows >= min_rows && c.rows <= max_rows &&
+           (rows_multiple_of == 0 || c.rows % rows_multiple_of == 0) && c.cols >= min_cols &&
+           c.cols <= max_cols &&
            (cols_not_multiple_of == 0 || c.cols % cols_not_multiple_of != 0) &&
            (cols_multiple_of == 0 || c.cols % cols_multiple_of == 0) &&
            flag_matches(swizzled, c.swizzled) && flag_matches(mixed_types, c.itype != c.wtype) &&
@@ -164,7 +177,8 @@ struct Table {
 
 const std::vector<Table> &tables() {
   constexpr auto LN = NVTE_Norm_Type::LayerNorm;
-  const auto cutedsl_rules = [](std::initializer_list<Rule> arch_rules) {
+  const auto cutedsl_rules = [](std::initializer_list<Rule> arch_rules,
+                                std::initializer_list<Rule> rubin_rules = {}) {
     std::vector<Rule> rules = {
         prefer(kFwd).cols_not_multiple(32),
         prefer(kBwd).cols_not_multiple(128),
@@ -176,7 +190,96 @@ const std::vector<Table> &tables() {
         avoid(kBwd).reserved(true),
     };
     rules.insert(rules.end(), arch_rules.begin(), arch_rules.end());
+    rules.insert(rules.begin(), rubin_rules.begin(), rubin_rules.end());
+    for (size_t i = 0; i < rubin_rules.size(); ++i) {
+      rules[i].rubin();
+    }
     return rules;
+  };
+  static const std::initializer_list<Rule> rubin_rules = {
+      // On Rubin the persistent layout loses to cuDNN for short, wide mixed-type forwards.
+      avoid(kFwd)
+          .only(kHP)
+          .bf16_weights_to(DType::kBFloat16)
+          .fp32(true)
+          .reserved(true)
+          .rows(127, 256)
+          .cols(7680, 8320)
+          .cols_multiple(128),
+      // Independent warp rows use the full SM budget, via the launch-time row-count check.
+      prefer(kFwd)
+          .only(kHP)
+          .bf16_to(DType::kBFloat16)
+          .reserved(false)
+          .rows(4096, kAnySize)
+          .cols(384, 640)
+          .cols_multiple(128),
+      prefer(kFwd)
+          .only(kHP)
+          .bf16_to(DType::kBFloat16)
+          .reserved(false)
+          .rows(8192, 12288)
+          .cols(1280, 1408)
+          .cols_multiple(128),
+      prefer(kFwd)
+          .only(kFP8Current)
+          .bf16_to(DType::kFloat8E4M3)
+          .reserved(false)
+          .rows(4096, kAnySize)
+          .cols(384, 1024),
+      prefer(kFwd)
+          .only(kFP8Current)
+          .bf16_to(DType::kFloat8E4M3)
+          .reserved(true)
+          .rows(3072, 4096)
+          .rows_multiple(2)
+          .cols(384, 1024)
+          .cols_multiple(128),
+      prefer(kFwd)
+          .only(kFP8Current | kFP8Delayed)
+          .bf16_to(DType::kFloat8E4M3)
+          .rows(4096, kAnySize)
+          .rows_multiple(4)
+          .cols(1024, 1024),
+      // Keep the native kernel where its columnwise MXFP8 tiles are faster by over 3%.
+      avoid(kFwd)
+          .only(kMXFP8Col)
+          .bf16_to(DType::kFloat8E4M3)
+          .swizzled_scales(false)
+          .reserved(false)
+          .rows(2048, 2048)
+          .cols(6144, 7168)
+          .cols_multiple(128),
+      prefer(kFwd)
+          .only(kMXFP8Row)
+          .bf16_to(DType::kFloat8E4M3)
+          .swizzled_scales(false)
+          .rows(16384, 32768)
+          .cols(896, 1152)
+          .cols_multiple(128),
+      prefer(kBwd).bf16_to(DType::kBFloat16).rows(512, 1536).cols(28672, 32768).cols_multiple(128),
+      prefer(kBwd)
+          .bf16_to(DType::kBFloat16)
+          .reserved(true)
+          .rows(2047, kAnySize)
+          .cols(6656, 8192)
+          .cols_multiple(128),
+      prefer(kBwd)
+          .bf16_to(DType::kBFloat16)
+          .reserved(true)
+          .rows(4096, kAnySize)
+          .cols(4096, 8192)
+          .cols_multiple(128),
+      // The native RMSNorm kernel needs complete four-row tiles for this width.
+      avoid(kBwd)
+          .only(NVTE_Norm_Type::RMSNorm)
+          .bf16_to(DType::kBFloat16)
+          .rows(8192, kAnySize)
+          .rows_multiple(4)
+          .cols(1024, 1024),
+      prefer(kBwd).bf16_to(DType::kBFloat16).reserved(true).rows(16383, kAnySize).cols(1024, 1024),
+      avoid(kBwdAdd).bf16_to(DType::kBFloat16).reserved(false).rows(127, 256).cols(8192, 8192),
+      prefer(kBwdAdd).bf16_to(DType::kBFloat16).reserved(true).rows(127, 256).cols(8192, 8192),
   };
   static const std::vector<Table> t = {
       {90,
@@ -207,71 +310,80 @@ const std::vector<Table> &tables() {
        }},
       {100,
        107,
-       cutedsl_rules({
-           prefer(kFwd).only(kHP).cols_not_multiple(128).cols(2560, kAnySize),
-           // Prefer CuTeDSL for narrow BF16 rows when it is within 3% of the fastest backend.
-           prefer(kFwd)
-               .only(kHP)
-               .bf16_to(DType::kBFloat16)
-               .rows(4096, kAnySize)
-               .cols(256, 1024)
-               .cols_multiple(128)
-               .sm_archs(100, 100),
-           prefer(kFwd)
-               .only(kFP8Current)
-               .bf16_to(DType::kFloat8E4M3)
-               .reserved(false)
-               .rows(4096, kAnySize)
-               .cols(256, 1024)
-               .sm_archs(100, 100),
-           avoid(kFwd).only(kHP).rows(768, kAnySize).cols(0, 1023),
-           avoid(kFwd).only(kHP).rows(8192, kAnySize).cols(0, 2047),
-           avoid(kFwd).only(kHP).cols(28673, kAnySize),
-           avoid(kFwd)
-               .only(kHP)
-               .fp32(false)
-               .cols_multiple(256)
-               .rows(1280, 3072)
-               .cols(8192, 16384)
-               .sm_archs(100, 100),
-           avoid(kFwd)
-               .only(kFP8Delayed)
-               .fp32(false)
-               .cols_multiple(1024)
-               .rows(512, kAnySize)
-               .cols(65536, kAnySize)
-               .sm_archs(100, 100),
-           avoid(kFwd)
-               .only(kFP8Delayed)
-               .fp32(false)
-               .rows(2048, kAnySize)
-               .cols(16384, 16384)
-               .sm_archs(100, 100),
-           avoid(kFwd)
-               .only(kFP8Delayed)
-               .fp32(false)
-               .rows(1024, kAnySize)
-               .cols(32768, 32768)
-               .sm_archs(100, 100),
-           avoid(kFwd)
-               .only(kFP8Delayed)
-               .fp32(false)
-               .cols_multiple(1024)
-               .rows(4096, kAnySize)
-               .cols(8192, 16384)
-               .sm_archs(100, 100),
-           avoid(kFwd)
-               .only(kHPAmax | kFP8Delayed | kFP8Current | kNVFP4)
-               .rows(4096, kAnySize)
-               .cols(0, 1024),
-           avoid(kFwd).only(kMXFP8Row).rows(16384, kAnySize).cols(0, 1024),
-           prefer(kFwd).only(kMXFP8Col).swizzled_scales(true).rows(0, 127).cols(0, 8192),
-           avoid(kFwd).only(kMXFP8Col).rows(0, 511),
-           prefer(kBwd).rows(768, 2047).cols(0, 2047),
-           avoid(kBwd).rows(0, 2047),
-           avoid(kBwdAdd).rows(0, 128).cols(0, 8192),
-       }),
+       cutedsl_rules(
+           {
+               prefer(kFwd).only(kHP).cols_not_multiple(128).cols(2560, kAnySize),
+               // Prefer CuTeDSL for narrow BF16 rows when it is within 3% of the fastest backend.
+               prefer(kFwd)
+                   .only(kHP)
+                   .bf16_to(DType::kBFloat16)
+                   .rows(4096, kAnySize)
+                   .cols(256, 1024)
+                   .cols_multiple(128)
+                   .sm_archs(100, 100),
+               prefer(kFwd)
+                   .only(kFP8Current)
+                   .bf16_to(DType::kFloat8E4M3)
+                   .reserved(false)
+                   .rows(4096, kAnySize)
+                   .cols(256, 1024)
+                   .sm_archs(100, 100),
+               avoid(kFwd).only(kHP).rows(768, kAnySize).cols(0, 1023),
+               avoid(kFwd).only(kHP).rows(8192, kAnySize).cols(0, 2047),
+               avoid(kFwd).only(kHP).cols(28673, kAnySize),
+               avoid(kFwd)
+                   .only(kHP)
+                   .fp32(false)
+                   .cols_multiple(256)
+                   .rows(1280, 3072)
+                   .cols(8192, 16384)
+                   .sm_archs(100, 100),
+               avoid(kFwd)
+                   .only(kFP8Delayed)
+                   .fp32(false)
+                   .cols_multiple(1024)
+                   .rows(512, kAnySize)
+                   .cols(65536, kAnySize)
+                   .sm_archs(100, 100),
+               avoid(kFwd)
+                   .only(kFP8Delayed)
+                   .fp32(false)
+                   .rows(2048, kAnySize)
+                   .cols(16384, 16384)
+                   .sm_archs(100, 100),
+               avoid(kFwd)
+                   .only(kFP8Delayed)
+                   .fp32(false)
+                   .rows(1024, kAnySize)
+                   .cols(32768, 32768)
+                   .sm_archs(100, 100),
+               avoid(kFwd)
+                   .only(kFP8Delayed)
+                   .fp32(false)
+                   .cols_multiple(1024)
+                   .rows(4096, kAnySize)
+                   .cols(8192, 16384)
+                   .sm_archs(100, 100),
+               avoid(kFwd)
+                   .only(kHPAmax | kFP8Delayed | kFP8Current | kNVFP4)
+                   .rows(4096, kAnySize)
+                   .cols(0, 1024),
+               avoid(kFwd).only(kMXFP8Row).rows(16384, kAnySize).cols(0, 1024),
+               prefer(kFwd).only(kMXFP8Col).swizzled_scales(true).rows(0, 127).cols(0, 8192),
+               avoid(kFwd).only(kMXFP8Col).rows(0, 511),
+               prefer(kBwd).rows(768, 2047).cols(0, 2047),
+               avoid(kBwd).rows(0, 2047),
+               avoid(kBwdAdd).rows(0, 128).cols(0, 8192),
+           },
+           rubin_rules),
        {
+           avoid(kBwd)
+               .only(NVTE_Norm_Type::RMSNorm)
+               .bf16_to(DType::kBFloat16)
+               .rows(8192, kAnySize)
+               .rows_multiple(4)
+               .cols(1024, 1024)
+               .rubin(),
            avoid(kBwd).cols_not_multiple(128),
            avoid(kBwdAdd).cols_not_multiple(128),
            avoid(kFwd).only(kHPAmax).cols(0, 4096),
@@ -319,7 +431,7 @@ bool prefer_bf16_with_margin(const NormCase &c, int arch) {
          (c.cols >= 7680 && c.cols <= 16384);
 }
 
-bool cutedsl_preferred(const NormCase &c, bool zero_centered_gamma) {
+bool cutedsl_preferred(const NormCase &c) {
   // The fused quantized kernels require vectors of eight elements. High-precision output
   // can use scalar accesses at any width.
   if (c.stage == kFwd && c.cols % 8 != 0) {
@@ -329,7 +441,7 @@ bool cutedsl_preferred(const NormCase &c, bool zero_centered_gamma) {
   const int arch = norm_tuning_arch();
   const Table *t = table_of(arch);
   return t == nullptr || decide(t->cutedsl, c, arch) ||
-         (!zero_centered_gamma && prefer_bf16_with_margin(c, arch));
+         (!c.zero_centered_gamma && prefer_bf16_with_margin(c, arch));
 }
 
 bool cudnn_preferred(const NormCase &c) {
@@ -444,8 +556,9 @@ std::vector<NormRoute> norm_fwd_routes(NVTE_Norm_Type norm, const Tensor &x, con
                      x.data.dtype,
                      gamma.data.dtype,
                      reserves_sms(multiprocessorCount),
-                     z.data.dtype};
-    const bool cutedsl_first = !cutedsl || cutedsl_preferred(c, zero_centered_gamma) ||
+                     z.data.dtype,
+                     zero_centered_gamma};
+    const bool cutedsl_first = !cutedsl || cutedsl_preferred(c) ||
                                bf16_fwd_variant(norm, x, gamma, z, multiprocessorCount,
                                                 zero_centered_gamma) != NormFwdVariant::kDefault;
     if (cudnn_preferred(c)) {
@@ -484,11 +597,19 @@ NormFwdVariant bf16_fwd_variant(NVTE_Norm_Type norm, const Tensor &x, const Tens
     if (m >= 4095 && m <= 17309 && n >= 256 && n <= 1024) return V::kIndependentWarpRows;
     return V::kDefault;
   }
-  if (arch != 100 || z.data.dtype != DType::kFloat8E4M3 || z.scale.dptr == nullptr ||
-      z.scale_inv.dptr == nullptr || z.amax.dptr == nullptr || reserves_sms(available_sms)) {
+  if ((arch != 100 && arch != 107) || z.data.dtype != DType::kFloat8E4M3 ||
+      z.scale.dptr == nullptr || z.scale_inv.dptr == nullptr || z.amax.dptr == nullptr ||
+      reserves_sms(available_sms)) {
     return V::kDefault;
   }
   if (m == 0 || m > 8193 || n < 49152 || n > 196608 || n % 8192 != 0) {
+    return V::kDefault;
+  }
+  if (arch == 107) {
+    if (norm == NVTE_Norm_Type::RMSNorm && m <= 256) {
+      if (n == 65536) return V::kPrefetch8;
+      if (n == 98304) return V::kVector8;
+    }
     return V::kDefault;
   }
   if (norm == NVTE_Norm_Type::LayerNorm) {
@@ -518,7 +639,7 @@ NormFwdVariant bf16_fwd_variant(NVTE_Norm_Type norm, const Tensor &x, const Tens
 
 NormBwdVariant norm_bwd_variant(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, const Tensor &x,
                                 const Tensor &gamma, const Tensor &dz, int multiprocessorCount,
-                                bool aligned) {
+                                bool aligned, bool zero_centered_gamma) {
   using V = NormBwdVariant;
   const auto [rows, cols] = x.flat_2d_dims();
   constexpr size_t min_cols = 49152;
@@ -526,9 +647,16 @@ NormBwdVariant norm_bwd_variant(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, cons
   if (norm != NVTE_Norm_Type::LayerNorm || stage != NVTE_Norm_Stage::Backward || !aligned ||
       x.data.dtype != DType::kBFloat16 || gamma.data.dtype != DType::kBFloat16 ||
       dz.data.dtype != DType::kBFloat16 || cols % 8 != 0 || cols < min_cols || cols > max_cols ||
-      rows == 0 || norm_tuning_arch() != 100 || reserves_sms(multiprocessorCount)) {
+      rows == 0 || reserves_sms(multiprocessorCount)) {
     return V::kDefault;
   }
+
+  const int arch = norm_tuning_arch();
+  if (arch == 107) {
+    return !zero_centered_gamma && rows > 64 && rows <= 256 && cols <= 65536 ? V::kTwoGrid
+                                                                             : V::kDefault;
+  }
+  if (arch != 100) return V::kDefault;
 
   // Very short batches can compute the input and weight gradients in independent clusters
   // of the same launch. The weight reduction becomes more expensive as rows or columns grow.
@@ -584,10 +712,18 @@ std::vector<NormRoute> norm_bwd_routes(NVTE_Norm_Type norm, NVTE_Norm_Stage stag
   if (mode == CudnnNormMode::kForced) {
     routes = filter({R::kCudnn, R::kTe, R::kCuTeDSL}, available);
   } else {
-    const NormCase c{norm,  stage, NormFwdFormat::kHighPrecision,     false, rows, cols,
-                     itype, wtype, reserves_sms(multiprocessorCount), dztype};
-    if (cutedsl &&
-        (variant != NormBwdVariant::kDefault || cutedsl_preferred(c, zero_centered_gamma))) {
+    const NormCase c{norm,
+                     stage,
+                     NormFwdFormat::kHighPrecision,
+                     false,
+                     rows,
+                     cols,
+                     itype,
+                     wtype,
+                     reserves_sms(multiprocessorCount),
+                     dztype,
+                     zero_centered_gamma};
+    if (cutedsl && (variant != NormBwdVariant::kDefault || cutedsl_preferred(c))) {
       // The workspace query sizes the workspace for the CuTeDSL kernels and the route after them
       // (see norm_bwd_dispatch), which Transformer Engine's kernels size at no cost (cuDNN builds
       // a graph for it).
