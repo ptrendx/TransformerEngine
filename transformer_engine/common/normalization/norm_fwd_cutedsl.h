@@ -89,7 +89,8 @@ struct NormFwdConfig {
   normalization::NormFwdVariant variant = normalization::NormFwdVariant::kDefault;
 
   // Bit layout: itype [3:0], wtype [7:4], otype [11:8], format [14:12], flags [21:15],
-  // SM architecture [30:22] (9 bits), normalization [31], hidden size [52:32], variant [55:53].
+  // SM architecture [30:22] (9 bits), normalization [31], hidden size [52:32],
+  // variant [56:53].
   uint64_t to_id() const {
     static_assert(static_cast<uint32_t>(DType::kNumTypes) <= 16,
                   "DType no longer fits in the 4 bits to_id() gives it.");
@@ -185,24 +186,37 @@ inline std::optional<NormFwdConfig> make_norm_fwd_cutedsl_config(
     *reason = "the input has no rows.";
     return std::nullopt;
   }
-  if (cols % 8 != 0) {
-    // The kernels access a row in vectors of 8 values.
-    *reason = "the hidden size must be a multiple of 8.";
+  if (rows > static_cast<size_t>(INT32_MAX)) {
+    *reason = "the input has 2^31 rows or more.";
     return std::nullopt;
   }
-  if (cols > (1u << 20)) {
-    *reason = "the hidden size must be at most 2^20.";
+  if (cols == 0 || cols > (1u << 20)) {
+    *reason = "the hidden size must be positive and at most 2^20.";
     return std::nullopt;
   }
-  // The kernels are compiled for these alignments (see compile_norm_fwd), which the workspace
-  // query and the call must both check: vectors of 16 bytes of the input, gamma, beta and the
-  // output data, and 4 bytes of the statistics, the scaling factors, the scale and the amax.
-  if (!is_aligned_ptr(x.data.dptr, 16) || !is_aligned_ptr(gamma.data.dptr, 16) ||
-      (beta != nullptr && !is_aligned_ptr(beta->data.dptr, 16)) ||
-      !is_aligned_ptr(z.data.dptr, 16) || !is_aligned_ptr(z.columnwise_data.dptr, 16)) {
-    *reason = "the input, gamma, beta and output data must be 16-byte aligned.";
-    return std::nullopt;
+  const bool high_precision =
+      is_high_precision_dtype(z.data.dtype) && z.scaling_mode == NVTE_DELAYED_TENSOR_SCALING;
+  const bool vector_aligned =
+      cols % 8 == 0 && is_aligned_ptr(x.data.dptr, 16) && is_aligned_ptr(gamma.data.dptr, 16) &&
+      (beta == nullptr || is_aligned_ptr(beta->data.dptr, 16)) && is_aligned_ptr(z.data.dptr, 16) &&
+      is_aligned_ptr(z.columnwise_data.dptr, 16);
+  if (!vector_aligned) {
+    if (!high_precision) {
+      *reason =
+          "fused quantized output requires a hidden size divisible by 8 and 16-byte "
+          "alignment of the input, affine parameters and output data.";
+      return std::nullopt;
+    }
+    const auto element_aligned = [](const SimpleTensor &t) {
+      return is_aligned_ptr(t.dptr, typeToSize(t.dtype));
+    };
+    if (!element_aligned(x.data) || !element_aligned(gamma.data) ||
+        (beta != nullptr && !element_aligned(beta->data)) || !element_aligned(z.data)) {
+      *reason = "the input, affine parameters and output data must be element-aligned.";
+      return std::nullopt;
+    }
   }
+  // Statistics, scaling factors, scale and amax are compiled with 4-byte alignment.
   if ((mu != nullptr && !is_aligned_ptr(mu->data.dptr, 4)) ||
       (rsigma != nullptr && !is_aligned_ptr(rsigma->data.dptr, 4)) ||
       !is_aligned_ptr(z.scale_inv.dptr, 4) || !is_aligned_ptr(z.columnwise_scale_inv.dptr, 4) ||
@@ -212,6 +226,7 @@ inline std::optional<NormFwdConfig> make_norm_fwd_cutedsl_config(
   }
   NormFwdConfig config{};
   config.norm = norm;
+  if (!vector_aligned) config.variant = normalization::NormFwdVariant::kScalar;
   config.itype = x.data.dtype;
   config.wtype = gamma.data.dtype;
   config.cols = static_cast<uint32_t>(cols);
@@ -274,14 +289,13 @@ inline std::optional<NormFwdConfig> make_norm_fwd_cutedsl_config(
       *reason = "FP8 output requires a scale (delayed scaling) or an amax (current scaling).";
       return std::nullopt;
     }
-  } else if (is_high_precision_dtype(z.data.dtype) &&
-             z.scaling_mode == NVTE_DELAYED_TENSOR_SCALING) {
+  } else if (high_precision) {
     config.format = NormOutputFormat::kHighPrecision;
     config.otype = z.data.dtype;
     config.with_amax = z.amax.dptr != nullptr;
     config.colwise = false;
     config.swizzled = false;
-    if (sm_arch == 107 && cols == 8192 && !config.row_loop && !config.with_amax &&
+    if (vector_aligned && sm_arch == 107 && cols == 8192 && !config.row_loop && !config.with_amax &&
         config.itype == DType::kFloat32 && config.wtype == DType::kBFloat16 &&
         config.otype == DType::kBFloat16) {
       // Eight warps reduce register pressure once there are two waves of four CTAs per SM.
@@ -319,8 +333,16 @@ inline const NormFwdKernel *get_norm_fwd_cutedsl_kernel(
     return nullptr;
   }
   const NormFwdKernel *kernel = (*config)->get_kernel();
-  if (kernel == nullptr && (*config)->variant != normalization::NormFwdVariant::kDefault) {
-    (*config)->variant = normalization::NormFwdVariant::kDefault;
+  using Variant = normalization::NormFwdVariant;
+  if (kernel == nullptr && (*config)->variant != Variant::kDefault &&
+      (*config)->variant != Variant::kScalar) {
+    (*config)->variant = Variant::kDefault;
+    kernel = (*config)->get_kernel();
+  }
+  if (kernel == nullptr && (*config)->format == NormOutputFormat::kHighPrecision &&
+      (*config)->variant != Variant::kScalar) {
+    // The vector layout cannot hold some wide rows, especially on pre-Hopper devices.
+    (*config)->variant = Variant::kScalar;
     kernel = (*config)->get_kernel();
   }
   if (kernel == nullptr) {

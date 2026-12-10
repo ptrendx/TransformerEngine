@@ -58,6 +58,9 @@ from transformer_engine.common.CuTeDSL.normalization.norm_fwd_mxfp8_stream impor
 from transformer_engine.common.CuTeDSL.normalization.norm_fwd_mxfp8_tile import (
     NormFwdMxfp8TileKernel,
 )
+from transformer_engine.common.CuTeDSL.normalization.norm_fwd_scalar import (
+    NormFwdScalarKernel,
+)
 from transformer_engine.common.CuTeDSL.normalization.norm_fwd_two_pass import NormFwdTwoPassKernel
 
 logger = logging.getLogger("transformer_engine.cutedsl.normalization")
@@ -76,6 +79,7 @@ class NormFwdVariant(IntEnum):
     TMA8 = 5
     EIGHT_WARP_ROW = 6
     INDEPENDENT_WARP_ROWS = 7
+    SCALAR = 8
 
 
 def _narrow_layout(cfg: NormFwdConfig, sm_arch: Optional[int], layout: NormFwdLayout):
@@ -617,7 +621,7 @@ class NormFwdKernel(
             ).launch(**config)
 
 
-def compile_norm_fwd(kernel_obj: NormFwdKernel):
+def compile_norm_fwd(kernel_obj: NormFwdKernel | NormFwdScalarKernel):
     """Compile the launcher with a symbolic row count and return the TVM-FFI callable."""
     cfg = kernel_obj.cfg
     logger.debug("Compiling CuTeDSL normalization forward kernel: %s", kernel_obj)
@@ -627,14 +631,17 @@ def compile_norm_fwd(kernel_obj: NormFwdKernel):
     def fake(dtype, shape, align=16):
         return fake_tensor(dtype, shape, align)
 
-    x_fake = fake(cfg.ITYPE, (sym_m, n))
-    gamma_fake = fake(cfg.WTYPE, (n,))
-    beta_fake = fake(cfg.WTYPE, (n,)) if cfg.IS_LAYERNORM else None
+    x_align = cfg.ITYPE.width // 8 if cfg.SCALAR else 16
+    weight_align = cfg.WTYPE.width // 8 if cfg.SCALAR else 16
+    x_fake = fake(cfg.ITYPE, (sym_m, n), x_align)
+    gamma_fake = fake(cfg.WTYPE, (n,), weight_align)
+    beta_fake = fake(cfg.WTYPE, (n,), weight_align) if cfg.IS_LAYERNORM else None
     mu_fake = fake(Float32, (sym_m,), 4) if cfg.IS_LAYERNORM else None
     rsigma_fake = fake(Float32, (sym_m,), 4)
     z_row = s_row = z_col = s_col = amax = None
     if cfg.FMT == "high_precision":
-        z_row = fake(cfg.OTYPE, (sym_m, n))
+        output_align = cfg.OTYPE.width // 8 if cfg.SCALAR else 16
+        z_row = fake(cfg.OTYPE, (sym_m, n), output_align)
     elif cfg.FMT == "mxfp8":
         # TE pads scales to (roundup(M, 128), roundup(ceil(N / 32), 4)) and
         # (roundup(ceil(M / 32), 4), roundup(N, 128)).
@@ -719,6 +726,7 @@ def get_norm_fwd_function_v2(
             return _LAUNCH_CODES[fn_name]
         major, minor = device_compute_capability()
         try:
+            selection = NormFwdVariant(variant)
             cfg = NormFwdConfig(
                 norm,
                 itype,
@@ -733,12 +741,14 @@ def get_norm_fwd_function_v2(
                 gamma_in_weight_dtype,
                 int(cols),
                 bool(row_loop),
+                selection == NormFwdVariant.SCALAR,
             )
             # The architecture of the current device, which the dispatcher's registry key
             # (fn_name) includes.
             sm_arch = 10 * major + minor
-            selection = NormFwdVariant(variant)
-            if selection == NormFwdVariant.DEFAULT:
+            if cfg.SCALAR:
+                kernel = NormFwdScalarKernel(cfg, sm_arch)
+            elif selection == NormFwdVariant.DEFAULT:
                 kernel = NormFwdKernel(cfg, sm_arch)
             elif selection == NormFwdVariant.EIGHT_WARP_ROW:
                 kernel = NormFwdKernel(cfg, sm_arch, NormFwdLayout(1, 1, 8, 1))

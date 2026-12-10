@@ -94,6 +94,12 @@ void compute_ref_backward(const NormType norm_type, const float *output_grad, co
     for (size_t j = 0; j < H; ++j) beta_grad[j] = static_cast<WeightType>(dbeta[j]);
 }
 
+inline bool cutedsl_runs_high_precision_fwd() {
+  const int cc = getDeviceComputeCapability();
+  return cutedsl_backend_enabled() &&
+         (cc == 80 || cc == 86 || cc == 89 || cutedsl_runs_on_device());
+}
+
 inline bool cutedsl_runs_bwd() {
   const int cc = getDeviceComputeCapability();
   return cutedsl_backend_enabled() &&
@@ -142,7 +148,8 @@ void performTest(const SweepCase &c, bool use_cutedsl = true, cudaStream_t strea
   const DType addtype = c.addtype == DType::kNumTypes ? wtype : c.addtype;
   const CudnnNormSelection cudnn_selection(c.cudnn);
   const bool use_cudnn = c.cudnn == CudnnUse::kForced;
-  const bool cutedsl_fwd = use_cutedsl && cutedsl_runs_fwd(H);
+  const bool cutedsl_fwd =
+      use_cutedsl && (isFp8Type(otype) ? cutedsl_runs_fwd(H) : cutedsl_runs_high_precision_fwd());
   const bool cutedsl_bwd = use_cutedsl && cutedsl_runs_bwd();
   int device = 0;
   cudaDeviceProp prop{};
@@ -179,7 +186,7 @@ void performTest(const SweepCase &c, bool use_cutedsl = true, cudaStream_t strea
   // Without a mixed forward kernel, exercise the backward with the CPU reference statistics.
   const bool run_fwd = cutedsl_fwd || (itype == wtype && legacy_output);
   if (!run_fwd && !run_bwd) {
-    GTEST_SKIP() << "This forward dtype combination requires CuTeDSL and a multiple of 8";
+    GTEST_SKIP() << "This forward dtype combination requires a supported CuTeDSL kernel";
   }
   const bool layernorm = norm_type == NormType::LayerNorm;
   const float epsilon = 1e-5f;
@@ -419,6 +426,19 @@ std::vector<SweepCase> make_cases() {
                        CudnnUse::kForced});
     }
   }
+  // Mixed dtypes on both sides of the 128-column boundary and in a wide row.
+  for (const Variant v : variants) {
+    const DType addtype = v == Variant::RMSNormAdd ? f32 : DType::kNumTypes;
+    cases.push_back(
+        {v, f32, f16, bf16, 37, 127, false, false, Dist::Uniform, false, 0, no_cudnn, bf16});
+    cases.push_back(
+        {v, f32, bf16, f16, 37, 129, true, true, Dist::Uniform, false, 1, no_cudnn, f16, addtype});
+    cases.push_back(
+        {v, bf16, f32, bf16, 37, 8193, false, false, Dist::Uniform, false, 0, no_cudnn, f16});
+  }
+  for (const Variant v : {Variant::LayerNorm, Variant::RMSNorm}) {
+    cases.push_back({v, f16, f32, f32, 37, 3, false, false, Dist::Uniform, true, 0, no_cudnn});
+  }
   // Independent dz and add types through both the bulk-copy and vector-copy paths.
   for (const Variant v : variants) {
     cases.push_back({v, f32, f32, bf16, 257, 8192, false, false, Dist::Uniform, false, 0,
@@ -537,8 +557,8 @@ std::string determinism_case_name(const testing::TestParamInfo<DeterminismCase> 
          std::to_string(c.rows) + "X" + std::to_string(c.cols);
 }
 
-// Slicing BF16 beta at an odd element breaks the 16-byte alignment required by CuTeDSL
-// and cuDNN. Dispatch must honor the slice even when cuDNN is requested.
+// Slicing BF16 beta at an odd element breaks 16-byte alignment. Dispatch must honor
+// the slice even when cuDNN is requested.
 void performUnalignedBetaTest(const CudnnUse cudnn) {
   const CudnnNormSelection cudnn_selection(cudnn);
   const size_t N = 64, H = 1024;

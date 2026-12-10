@@ -261,9 +261,9 @@ def e4m3_bits_to_f32(bits: Uint16) -> Float32:
 
 @cute.jit
 def warp_max_f32(x: Float32) -> Float32:
-    """The maximum of x over the warp (NaN ignored, as by max.f32): one redux.sync on sm_100 and
-    newer, butterfly shuffles before (redux.sync has no FP32 form there)."""
-    if cutlass.const_expr(target_arch_major() >= 10):
+    """The maximum of x over the warp, ignoring NaNs as max.f32 does."""
+    # FP32 redux.sync is available on SM10x, including SM103.
+    if cutlass.const_expr(target_arch_major() == 10):
         return cute.arch.warp_redux_sync(x, kind="fmax")
     for offset in (16, 8, 4, 2, 1):
         x = cute.arch.fmax(x, cute.arch.shuffle_sync_bfly(x, offset=offset))
@@ -328,6 +328,7 @@ class NormFwdConfig:
         gamma_in_weight_dtype: bool,
         cols: int,
         row_loop: bool = False,
+        scalar: bool = False,
     ):
         if norm not in NORMS:
             raise ValueError(f"unknown normalization {norm!r}")
@@ -337,8 +338,12 @@ class NormFwdConfig:
             raise ValueError(f"unsupported input type {itype!r}")
         if wtype not in ("BFloat16", "Float16", "Float32"):
             raise ValueError(f"unsupported weight type {wtype!r}")
-        if cols <= 0 or cols % VEC != 0:
-            raise ValueError(f"hidden size {cols} is not a positive multiple of {VEC}")
+        if cols <= 0:
+            raise ValueError(f"hidden size {cols} must be positive")
+        if scalar and fmt != "high_precision":
+            raise ValueError("scalar normalization requires high-precision output")
+        if not scalar and cols % VEC != 0:
+            raise ValueError(f"vectorized normalization requires a hidden size divisible by {VEC}")
         if fmt == "high_precision":
             if otype not in ("BFloat16", "Float16", "Float32"):
                 raise ValueError(f"unsupported output type {otype!r}")
@@ -374,11 +379,12 @@ class NormFwdConfig:
         self.GAMMA_IN_WEIGHT_DTYPE = gamma_in_weight_dtype
         self.N = cols
         self.ROW_LOOP = row_loop
+        self.SCALAR = scalar
         self._desc = (
             f"NormFwdConfig({norm}, {itype}, {wtype}, {otype}, {fmt}, "
             f"rowwise={rowwise}, colwise={colwise}, swizzled={swizzled}, amax={with_amax}, "
             f"zero_centered_gamma={zero_centered_gamma}/{gamma_in_weight_dtype}, N={cols}, "
-            f"row_loop={row_loop})"
+            f"row_loop={row_loop}, scalar={scalar})"
         )
 
     def __str__(self):

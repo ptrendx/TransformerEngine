@@ -320,8 +320,12 @@ bool prefer_bf16_with_margin(const NormCase &c, int arch) {
 }
 
 bool cutedsl_preferred(const NormCase &c, bool zero_centered_gamma) {
-  // CuTeDSL forward kernels access each row in vectors of eight values.
-  if (c.stage == kFwd && c.cols % 8 != 0) return false;
+  // The fused quantized kernels require vectors of eight elements. High-precision output
+  // can use scalar accesses at any width.
+  if (c.stage == kFwd && c.cols % 8 != 0) {
+    return c.format == NormFwdFormat::kHighPrecision ||
+           c.format == NormFwdFormat::kHighPrecisionAmax;
+  }
   const int arch = norm_tuning_arch();
   const Table *t = table_of(arch);
   return t == nullptr || decide(t->cutedsl, c, arch) ||
