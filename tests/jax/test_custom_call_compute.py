@@ -29,6 +29,7 @@ from transformer_engine.jax.layernorm_mlp import layernorm_mlp
 from transformer_engine.jax.cpp_extensions.activation import _jax_act_lu, _jax_quantize_dact_dbias
 from transformer_engine.jax.cpp_extensions.misc import get_cudnn_version
 from transformer_engine.jax.cpp_extensions.normalization import (
+    NormBwdPrimitive,
     NormFwdPrimitive,
     _jax_layernorm,
     _jax_rmsnorm,
@@ -485,6 +486,61 @@ def test_norm_ffi_output_dtype(norm_type, jit_enabled, out_dtype, monkeypatch):
     for grad, ref_grad in zip(jax.tree.leaves(grads), jax.tree.leaves(ref_pullback(dz))):
         assert grad.dtype == ref_grad.dtype == jnp.float32
         np.testing.assert_allclose(grad, ref_grad, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
+def test_norm_cutedsl_odd_width_output_dtype(norm_type, monkeypatch):
+    """Odd-width normalization returns FP32 values and BF16 cotangents through TE FFI."""
+    if os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND", "1") == "0":
+        pytest.skip("The CuTeDSL backend is disabled")
+    pytest.importorskip("tvm_ffi")
+    pytest.importorskip("cutlass")
+    sm = transformer_engine_jax.get_device_compute_capability(0)
+    if sm not in (80, 86, 89, 90, 120) and not 100 <= sm < 110:
+        pytest.skip("CuTeDSL normalization forward and backward are unavailable on this GPU")
+
+    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "NormFwdPrimitive=true,NormBwdPrimitive=true")
+    keys = jax.random.split(jax.random.PRNGKey(0), 4)
+    x = jax.random.normal(keys[0], (32, 129), dtype=jnp.float32).astype(jnp.bfloat16)
+    gamma = jax.random.normal(keys[1], (129,), dtype=jnp.float32).astype(jnp.bfloat16)
+    beta = (
+        jax.random.normal(keys[2], gamma.shape, dtype=jnp.float32).astype(jnp.bfloat16)
+        if norm_type == "layernorm"
+        else None
+    )
+    dz = jax.random.normal(keys[3], x.shape, dtype=jnp.float32)
+    epsilon = 1e-5
+
+    @jit
+    def forward_and_vjp(x, gamma, beta, dz):
+        y, pullback = jax.vjp(
+            lambda x, g, b: layernorm(x, g, b, norm_type, epsilon=epsilon, out_dtype=jnp.float32),
+            x,
+            gamma,
+            beta,
+        )
+        return y, pullback(dz)
+
+    def reference(x, gamma, beta):
+        x = x.astype(jnp.float32)
+        if beta is not None:
+            x = x - jnp.mean(x, axis=-1, keepdims=True)
+        rsigma = jax.lax.rsqrt(jnp.mean(x**2, axis=-1, keepdims=True) + epsilon)
+        y = x * rsigma * gamma.astype(jnp.float32)
+        return y if beta is None else y + beta.astype(jnp.float32)
+
+    lowered = forward_and_vjp.lower(x, gamma, beta, dz)
+    ir = lowered.as_text()
+    for primitive in (NormFwdPrimitive, NormBwdPrimitive):
+        assert f"stablehlo.custom_call @{primitive.name}" in ir
+    y, grads = jax.block_until_ready(lowered.compile()(x, gamma, beta, dz))
+    ref_y, ref_pullback = jax.vjp(reference, x, gamma, beta)
+    assert y.dtype == jnp.float32
+    assert_allclose(y, ref_y, rtol=2e-5, atol=2e-5)
+    assert jax.tree.structure(grads) == jax.tree.structure((x, gamma, beta))
+    for grad, ref_grad in zip(jax.tree.leaves(grads), jax.tree.leaves(ref_pullback(dz))):
+        assert grad.dtype == ref_grad.dtype == jnp.bfloat16
+        assert_allclose(grad, ref_grad, rtol=float(jnp.finfo(jnp.bfloat16).eps), atol=2e-5)
 
 
 def alternating_unit_norm_input(rows, dtype):
