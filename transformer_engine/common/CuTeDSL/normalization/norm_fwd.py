@@ -140,6 +140,7 @@ class NormFwdKernel(
     ):
         self.cfg = cfg
         self.sm_arch = sm_arch
+        tuning_arch = 100 if sm_arch == 103 else sm_arch
         if sm_arch is not None and sm_arch < 89 and cfg.FMT in ("fp8_delayed", "fp8_current"):
             raise ValueError("tensor-scaled FP8 output requires compute capability 8.9 or newer")
         self.LN = cfg.IS_LAYERNORM
@@ -173,7 +174,7 @@ class NormFwdKernel(
         self.MIN_CTAS_PER_SM = 0
         default_tile = layout is None and tile is None
         if default_tile:
-            tile = choose_tile(cfg.FMT, cfg.COLWISE, cfg.N, sm_arch, cfg.NORM, cfg.INPUT_BYTES)
+            tile = choose_tile(cfg.FMT, cfg.COLWISE, cfg.N, tuning_arch, cfg.NORM, cfg.INPUT_BYTES)
         # TILE: MXFP8 with column-wise data from a 32-row block held in shared memory (see
         # mxfp8_tile_kernel), with the decomposition `tile`.
         self.TILE = tile is not None
@@ -194,7 +195,7 @@ class NormFwdKernel(
         layout_min_ctas = 0
         if default_layout:
             layout, layout_min_ctas = choose_layout(
-                cfg.FMT, cfg.COLWISE, cfg.N, cfg.NORM, sm_arch, cfg.INPUT_BYTES
+                cfg.FMT, cfg.COLWISE, cfg.N, cfg.NORM, tuning_arch, cfg.INPUT_BYTES
             )
         tr, rpt, w, k = layout
         if not self.CLUSTER_LAUNCH and k != 1:
@@ -202,7 +203,7 @@ class NormFwdKernel(
         self.TR, self.RPT, self.W, self.K = tr, rpt, w, k
         # These kernels mask a partial row block in the same launch as the full blocks.
         self.SINGLE_GRID = (
-            sm_arch in (100, 107)
+            tuning_arch in (100, 107)
             and k == 1
             and not cfg.ROW_LOOP
             and (
@@ -264,8 +265,8 @@ class NormFwdKernel(
         # From sm_107 on, the register kernel of FP8 output with delayed scaling of long rows,
         # in the grid of one row block per CTA, bounds the registers so that 2 or 3 CTAs fit per SM.
         if (
-            sm_arch is not None
-            and sm_arch >= SM107_TUNED_FROM_ARCH
+            tuning_arch is not None
+            and tuning_arch >= SM107_TUNED_FROM_ARCH
             and cfg.FMT == "fp8_delayed"
             and not self.STREAM
             and cfg.N > 12288
@@ -282,7 +283,7 @@ class NormFwdKernel(
         use_wider_rms_cta = (
             default_layout
             and not (cfg.ROW_LOOP or cfg.WITH_AMAX)
-            and (sm_arch, cfg.FMT, cfg.NORM, cfg.N) == (100, "high_precision", "rmsnorm", 65536)
+            and (tuning_arch, cfg.FMT, cfg.NORM, cfg.N) == (100, "high_precision", "rmsnorm", 65536)
             and cfg.ITYPE in (cutlass.BFloat16, Float32)
             and cfg.WTYPE is cfg.OTYPE is cutlass.BFloat16
         )
@@ -292,7 +293,7 @@ class NormFwdKernel(
             self.WIDE = NormFwdKernel(cfg, sm_arch, NormFwdLayout(tr, rpt, 2 * w, k), few_rows=True)
         elif (
             default_layout
-            and _is_large_n_arch(sm_arch, cfg.FMT, cfg.N)
+            and _is_large_n_arch(tuning_arch, cfg.FMT, cfg.N)
             and 8192 < cfg.N <= 65536
             and not cfg.COLWISE
             and not cfg.ROW_LOOP
@@ -308,23 +309,28 @@ class NormFwdKernel(
             )
             self.WIDE.MIN_CTAS_PER_SM = self.MIN_CTAS_PER_SM
         # The kernels launched for few rows (WIDE, FEW_ROWS) prefetch gamma and beta.
-        self.PREFETCH_PARAMS = few_rows and prefetch_params(sm_arch, self)
+        self.PREFETCH_PARAMS = few_rows and prefetch_params(tuning_arch, self)
         # FEW_ROWS: where gamma and beta would be prefetched and there is no WIDE kernel, the
         # same layout is also compiled with the prefetch, which __call__ launches for grids of at
         # most FEW_ROWS_CTAS_PER_SM CTAs per available SM.
         self.FEW_ROWS = None
-        if default_layout and self.WIDE is None and not few_rows and prefetch_params(sm_arch, self):
+        if (
+            default_layout
+            and self.WIDE is None
+            and not few_rows
+            and prefetch_params(tuning_arch, self)
+        ):
             self.FEW_ROWS = NormFwdKernel(cfg, sm_arch, layout, few_rows=True)
             self.FEW_ROWS.MIN_CTAS_PER_SM = self.MIN_CTAS_PER_SM
 
-        if default_layout and (small_n := _narrow_layout(cfg, sm_arch, layout)) is not None:
+        if default_layout and (small_n := _narrow_layout(cfg, tuning_arch, layout)) is not None:
             small_layout, row_warps = small_n
             # Partial column iterations of ordinary normalization need more rows to pay off.
             self.SMALL_N_MIN_ROWS = (
                 16384 if not self.TWO_PASS and cfg.N > 384 and cfg.N % 128 else 4096
             )
             self.SMALL_N = NormFwdKernel(cfg, sm_arch, layout=small_layout, row_warps=row_warps)
-        self.TUNE_PERSISTENT_GRID = self.tunes_persistent_grid(sm_arch)
+        self.TUNE_PERSISTENT_GRID = self.tunes_persistent_grid(tuning_arch)
 
     def _init_tile(self, tile: NormFwdTile):
         """The attributes of the shared-memory kernel (see mxfp8_tile_kernel)."""

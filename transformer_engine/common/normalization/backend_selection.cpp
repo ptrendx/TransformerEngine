@@ -22,6 +22,12 @@ namespace {
 // for CuTeDSL over the other backends or for cuDNN over native CUDA. A list without a match
 // prefers its backend. See benchmarks/normalization for the shape benchmarks.
 
+// SM100 and SM103 share normalization tuning rules.
+int norm_tuning_arch() {
+  const int arch = cuda::sm_arch();
+  return arch == 103 ? 100 : arch;
+}
+
 constexpr size_t kAnySize = ~size_t{0};
 
 constexpr unsigned format_bit(NormFwdFormat f) { return 1u << static_cast<unsigned>(f); }
@@ -295,9 +301,9 @@ bool decide(const std::vector<Rule> &rules, const NormCase &c, int arch) {
   return true;
 }
 
-bool prefer_gb200_bf16_with_margin(const NormCase &c, int arch) {
+bool prefer_bf16_with_margin(const NormCase &c, int arch) {
   if (!c.reserved_sms || arch != 100 || c.itype != DType::kBFloat16 ||
-      c.wtype != DType::kBFloat16 || c.otype != DType::kBFloat16 || cuda::sm_count() != 152) {
+      c.wtype != DType::kBFloat16 || c.otype != DType::kBFloat16) {
     return false;
   }
   if (c.stage == kBwd) {
@@ -328,14 +334,14 @@ bool prefer_gb200_bf16_with_margin(const NormCase &c, int arch) {
 bool cutedsl_preferred(const NormCase &c, bool zero_centered_gamma) {
   // CuTeDSL forward kernels access each row in vectors of eight values.
   if (c.stage == kFwd && c.cols % 8 != 0) return false;
-  const int arch = cuda::sm_arch();
+  const int arch = norm_tuning_arch();
   const Table *t = table_of(arch);
   return t == nullptr || decide(t->cutedsl, c, arch) ||
-         (!zero_centered_gamma && prefer_gb200_bf16_with_margin(c, arch));
+         (!zero_centered_gamma && prefer_bf16_with_margin(c, arch));
 }
 
 bool cudnn_preferred(const NormCase &c) {
-  const int arch = cuda::sm_arch();
+  const int arch = norm_tuning_arch();
   const Table *t = table_of(arch);
   return t != nullptr && decide(t->cudnn, c, arch);
 }
@@ -449,7 +455,7 @@ std::vector<NormRoute> norm_fwd_routes(NVTE_Norm_Type norm, const Tensor &x, con
         norm == NVTE_Norm_Type::LayerNorm && format == NormFwdFormat::kHighPrecision &&
         rows <= 128 && cols >= 768 && cols <= 9216 && x.data.dtype == DType::kBFloat16 &&
         gamma.data.dtype == DType::kBFloat16 && z.data.dtype == DType::kBFloat16 &&
-        cuda::sm_arch() == 100 && cuda::sm_count() == 152;
+        norm_tuning_arch() == 100;
     const bool cutedsl_first = !cutedsl || (short_bf16_layernorm && cols % 8 == 0) ||
                                cutedsl_preferred(c, zero_centered_gamma) ||
                                bf16_fwd_variant(norm, x, gamma, z, multiprocessorCount,
@@ -480,20 +486,18 @@ NormFwdVariant bf16_fwd_variant(NVTE_Norm_Type norm, const Tensor &x, const Tens
     return V::kDefault;
   }
   const auto [m, n] = x.flat_2d_dims();
-  const int arch = cuda::sm_arch();
-  const bool gb200 = arch == 100 && cuda::sm_count() == 152;
+  const int arch = norm_tuning_arch();
   if (z.data.dtype == DType::kBFloat16) {
-    if ((!gb200 && arch != 103 && arch != 107) || !reserves_sms(available_sms) ||
-        z.amax.dptr != nullptr || n % 128 != 0) {
+    if ((arch != 100 && arch != 107) || !reserves_sms(available_sms) || z.amax.dptr != nullptr ||
+        n % 128 != 0) {
       return V::kDefault;
     }
     if (m >= 1 && m <= 128 && n >= 1280 && n <= 7808) return V::kEightWarpRow;
     if (m >= 4095 && m <= 17309 && n >= 256 && n <= 1024) return V::kIndependentWarpRows;
     return V::kDefault;
   }
-  if (!gb200 || z.data.dtype != DType::kFloat8E4M3 || z.scale.dptr == nullptr ||
-      z.scale_inv.dptr == nullptr || z.amax.dptr == nullptr ||
-      (available_sms > 0 && available_sms != 152)) {
+  if (arch != 100 || z.data.dtype != DType::kFloat8E4M3 || z.scale.dptr == nullptr ||
+      z.scale_inv.dptr == nullptr || z.amax.dptr == nullptr || reserves_sms(available_sms)) {
     return V::kDefault;
   }
   if (m == 0 || m > 8193 || n < 49152 || n > 196608 || n % 8192 != 0) {
@@ -534,8 +538,7 @@ NormBwdVariant norm_bwd_variant(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, cons
   if (norm != NVTE_Norm_Type::LayerNorm || stage != NVTE_Norm_Stage::Backward || !aligned ||
       x.data.dtype != DType::kBFloat16 || gamma.data.dtype != DType::kBFloat16 ||
       dz.data.dtype != DType::kBFloat16 || cols % 8 != 0 || cols < min_cols || cols > max_cols ||
-      rows == 0 || cuda::sm_arch() != 100 || cuda::sm_count() != 152 ||
-      reserves_sms(multiprocessorCount)) {
+      rows == 0 || norm_tuning_arch() != 100 || reserves_sms(multiprocessorCount)) {
     return V::kDefault;
   }
 

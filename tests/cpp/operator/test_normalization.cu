@@ -591,9 +591,10 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, NormFwdUnalignedBetaTestSuite,
 class NormSweepTestSuite : public ::testing::TestWithParam<SweepCase> {};
 
 TEST(NormDispatchTest, ShortBf16LayerNormWithReservedSms) {
-  if (getDeviceComputeCapability() != 100 || sm_count() != 152 ||
+  const int arch = getDeviceComputeCapability();
+  if ((arch != 100 && arch != 103) ||
       transformer_engine::getenv<int>("NVTE_NORM_FWD_USE_CUDNN", -1) != -1) {
-    GTEST_SKIP() << "Requires automatic normalization dispatch on GB200";
+    GTEST_SKIP() << "Requires automatic normalization dispatch on SM100 or SM103";
   }
   constexpr size_t rows = 64, cols = 4096;
   constexpr float epsilon = 1e-5f;
@@ -611,6 +612,7 @@ TEST(NormDispatchTest, ShortBf16LayerNormWithReservedSms) {
     SCOPED_TRACE(disable_cutedsl);
     const DisableCuTeDSL guard(disable_cutedsl);
     for (int margin : {0, 1, 64}) {
+      if (margin >= sm_count()) continue;
       SCOPED_TRACE(margin);
       run_norm_fwd(norm, inputs.input, inputs.gamma, inputs.beta, epsilon, output, stats.mu,
                    stats.rsigma, sm_count() - margin, false);
@@ -651,8 +653,9 @@ TEST(NormDeviceTest, CudnnPlansFollowCurrentDevice) {
 }
 
 TEST(NormDTypeTest, WideBf16LayerNormBackwardMetadataQueryWithUnalignedDx) {
-  if (!cutedsl_backend_enabled() || getDeviceComputeCapability() != 100 || sm_count() != 152) {
-    GTEST_SKIP() << "This case exercises the wide BF16 CuTeDSL LayerNorm route on GB200";
+  const int arch = getDeviceComputeCapability();
+  if (!cutedsl_backend_enabled() || (arch != 100 && arch != 103)) {
+    GTEST_SKIP() << "This case exercises the wide BF16 CuTeDSL LayerNorm route on SM100 or SM103";
   }
   const CudnnNormSelection cudnn_selection(CudnnUse::kDisabled);
   constexpr size_t rows = 8, cols = 131080;

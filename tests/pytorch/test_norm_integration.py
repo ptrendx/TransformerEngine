@@ -380,11 +380,10 @@ def test_sm8x_wide_layernorm_backward():
 @pytest.mark.parametrize(
     ("norm", "rows", "cols"), [("layernorm", 17, 90112), ("rmsnorm", 513, 65536)]
 )
-def test_gb200_wide_delayed_fp8(norm, rows, cols):
+def test_wide_delayed_fp8(norm, rows, cols):
     """Check unrounded amax, quantization and stats on the wide vector and TMA paths."""
-    props = torch.cuda.get_device_properties("cuda")
-    if (props.major, props.minor, props.multi_processor_count) != (10, 0, 152):
-        pytest.skip("The wide delayed-scaling layouts are tuned for GB200")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("The wide delayed-scaling layouts require SM100 or SM103")
     if not cutedsl_enabled:
         pytest.skip("The wide delayed-scaling layouts require CuTeDSL")
 
@@ -677,19 +676,17 @@ def test_graph_capture_of_first_call(norm, add):
 
 
 @pytest.mark.parametrize(
-    "rows, cols, expected_grid",
-    [(7, 131080, (24, 8)), (8, 131080, (8, 17)), (257, 90112, (23, 6))],
+    "rows, cols, grid_x, grid_y",
+    [(7, 131080, 24, 8), (8, 131080, 8, 17), (257, 90112, None, 6)],
     ids=["split", "two_grid", "resident"],
 )
-def test_wide_bf16_layernorm_backward(rows, cols, expected_grid, monkeypatch):
-    """The GB200 default route uses the intended grid and produces all three gradients."""
+def test_wide_bf16_layernorm_backward(rows, cols, grid_x, grid_y, monkeypatch):
+    """The default wide LayerNorm route uses the intended grid and computes all gradients."""
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if (props.major, props.minor, props.multi_processor_count) != (
-        10,
-        0,
-        152,
-    ) or not cutedsl_enabled:
-        pytest.skip("GB200 CuTeDSL backward is required")
+    if (props.major, props.minor) not in ((10, 0), (10, 3)) or not cutedsl_enabled:
+        pytest.skip("Wide CuTeDSL backward requires SM100 or SM103")
+    if grid_x is None:
+        grid_x = max(1, 23 * props.multi_processor_count // 152)
     if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
         pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
     from cuda.bindings import driver  # pylint: disable=import-outside-toplevel
@@ -735,7 +732,7 @@ def test_wide_bf16_layernorm_backward(rows, cols, expected_grid, monkeypatch):
             status, params = driver.cuGraphKernelNodeGetParams(node)
             assert status == driver.CUresult.CUDA_SUCCESS
             grids.append((params.gridDimX, params.gridDimY))
-    assert expected_grid in grids
+    assert (grid_x, grid_y) in grids
 
 
 @pytest.mark.skipif(
@@ -762,7 +759,10 @@ def test_unsupported_arch_raises(norm, fmt):
 def test_persistent_rmsnorm_fwd_graph(kind):
     """A private occupancy probe preserves positive-margin outputs under caller capture."""
     arch = torch.cuda.get_device_capability()
-    if not (arch == (10, 0) or (arch == (10, 7) and kind == "bf16")) or not cutedsl_enabled:
+    if (
+        not (arch in ((10, 0), (10, 3)) or (arch == (10, 7) and kind == "bf16"))
+        or not cutedsl_enabled
+    ):
         pytest.skip("This CuTeDSL layout requires persistent-grid tuning")
     if kind == "fp8_current_row" and not fp8_available:
         pytest.skip(reason_for_no_fp8)
@@ -797,16 +797,11 @@ def test_persistent_rmsnorm_fwd_graph(kind):
 def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin):
     """Check single-launch row tails and the mixed-input layout on either side of its cutoff."""
     arch = torch.cuda.get_device_capability()
-    if margin:
-        gb200 = (
-            arch == (10, 0)
-            and torch.cuda.get_device_properties("cuda").multi_processor_count == 152
-        )
-        supported = gb200 or arch in ((10, 3), (10, 7))
-    else:
-        supported = arch == (10, 7) or (arch == (10, 0) and not mixed_input)
+    supported = arch == (10, 7) or (arch in ((10, 0), (10, 3)) and not mixed_input)
     if not supported or not cutedsl_enabled:
         pytest.skip("This CuTeDSL forward layout is unavailable")
+    if margin >= torch.cuda.get_device_properties("cuda").multi_processor_count:
+        pytest.skip("The SM margin must leave at least one SM available")
     if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
         pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
     from cuda.bindings import driver  # pylint: disable=import-outside-toplevel

@@ -64,13 +64,15 @@ struct NormBwdKernel {
   // Each persistent cluster writes one row of FP32 weight-gradient partials.
   size_t num_partials(size_t rows, int multiprocessorCount) const {
     const size_t blocks = (rows + rows_per_cta - 1) / rows_per_cta;
+    const int all_sms = cuda::sm_count();
     if (resident_grid && uses_pipeline && ctas_per_cluster >= 3 && ctas_per_cluster <= 8) {
       // Observed active clusters of the persistent LayerNorm kernel on a 152-SM GB200,
       // indexed by the number of CTAs per cluster (3 through 8).
       constexpr std::array<size_t, 6> resident_clusters{46, 36, 28, 23, 15, 15};
-      return std::min(blocks, resident_clusters[ctas_per_cluster - 3]);
+      constexpr size_t reference_sms = 152;
+      const size_t clusters = resident_clusters[ctas_per_cluster - 3] * all_sms / reference_sms;
+      return std::min(blocks, std::max(size_t{1}, clusters));
     }
-    const int all_sms = cuda::sm_count();
     const bool reserved = multiprocessorCount > 0 && multiprocessorCount < all_sms;
     const size_t ctas = static_cast<size_t>(reserved ? multiprocessorCount : all_sms) * ctas_per_sm;
     const bool one_wave = reserved || ctas_per_cluster <= 2;
