@@ -36,27 +36,6 @@ enum class NormFwdFormat {
   kNVFP4,            // NVFP4
 };
 
-// A call, as the decision tables see it. The backward has no output format (kHighPrecision).
-struct NormCase {
-  NVTE_Norm_Type norm;
-  NVTE_Norm_Stage stage;
-  NormFwdFormat format;
-  bool swizzled;  // MXFP8 scales in the GEMM-swizzled layout
-  size_t rows;
-  size_t cols;
-  DType itype;        // input type
-  DType wtype;        // weight type
-  bool reserved_sms;  // the call may use fewer SMs than the device has (SM margin)
-  DType otype;        // forward output or backward incoming gradient type
-};
-
-// The default selection (variables unset) on the current device: whether the CuTeDSL kernels are
-// put before the other backends (when the CuTeDSL backend is enabled), and whether cuDNN is put
-// before Transformer Engine's kernels. On an architecture without a decision table, the CuTeDSL
-// kernels come first and Transformer Engine's kernels before cuDNN.
-bool cutedsl_preferred(const NormCase &c, bool zero_centered_gamma);
-bool cudnn_preferred(const NormCase &c);
-
 enum class NormRoute { kCuTeDSL, kCudnn, kTeMXFP8, kTe, kTemporary };
 
 NormFwdFormat norm_fwd_format(const Tensor &z);

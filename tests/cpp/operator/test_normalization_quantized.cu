@@ -859,6 +859,36 @@ TEST(NormFP8Test, MixedTemporaryRequiresCuTeDSL) {
   }
 }
 
+TEST(NormMxFp8Test, CompactRmsNormInferenceWithColumnwiseOutput) {
+  if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    GTEST_SKIP() << "MXFP8 needs Blackwell";
+  }
+  const DisableCuTeDSL disable_cutedsl;
+  const CudnnNormSelection cudnn_selection(CudnnUse::kForced);
+  constexpr size_t rows = 128, cols = 4096;
+  constexpr float epsilon = 1e-5f;
+  const QuantCase c{NormType::RMSNorm, DType::kBFloat16, Format::kMXFP8, DType::kFloat8E4M3,
+                    rows, cols, true, false, true};
+  auto [input, gamma, beta] = NormInputs(c.norm, rows, cols, c.itype);
+  Output output{"compact", false, make_output("z", c), NormStats(c.norm, rows, false)};
+
+  // cuDNN's graph with both outputs requires training statistics. Even when cuDNN is forced,
+  // inference uses the native fused kernel with room for aligned scratch statistics.
+  const size_t workspace_bytes =
+      run_norm_fwd_v2(c.norm, input, gamma, beta, epsilon, output.z, output.stats.mu,
+                      output.stats.rsigma, sm_count(), false, nullptr);
+  EXPECT_EQ(workspace_bytes, 256 + rows * sizeof(float) + 1);
+  ASSERT_NO_FATAL_FAILURE(expect_no_cuda_error());
+
+  auto stats = reference_stats<bf16>(c.norm, input, epsilon);
+  std::vector<float> expected(rows * cols);
+  compute_ref_output(c.norm, input.rowwise_cpu_dptr<bf16>(), gamma.rowwise_cpu_dptr<bf16>(),
+                     static_cast<const bf16 *>(nullptr), expected.data(), stats.mu, stats.rsigma,
+                     rows, cols, nullptr, 1.f, false, false);
+  output.z.to_cpu();
+  Mxfp8Format::check_reference<fp8e4m3>(c, output, expected);
+}
+
 TEST(NormMxFp8Test, CudnnRmsNormAffinePrecision) {
   if (getDeviceComputeCapability() < blackwellComputeCapability) {
     GTEST_SKIP() << "MXFP8 needs Blackwell";

@@ -58,8 +58,7 @@ inline bool norm_fwd_config_forces_temporary(const Tensor &z, const NVTEQuantiza
   if (is_nvfp4_scaling(z.scaling_mode)) {
     const bool four_over_six = c.nvfp4_4over6_mode != kNVTENVFP44Over6Disabled;
     return noop || c.nvfp4_2d_quantization || c.stochastic_rounding || four_over_six ||
-           (c.use_fast_math && !four_over_six) ||
-           (c.nvfp4_4over6_err_use_fast_math && four_over_six);
+           c.use_fast_math;
   }
   if (is_mxfp8_scaling(z.scaling_mode)) {
     return noop || c.mxfp8_2d_quantization || c.stochastic_rounding;
@@ -76,18 +75,18 @@ constexpr size_t kNormFwdTemporaryAlignment = 256;
 
 // The outer forward owns the aligned prefix. The inner forward gets the remaining workspace.
 // An empty workspace requests the combined size, including alignment padding.
-template <typename InnerBytes>
-char *norm_fwd_carve_workspace(Tensor *workspace, const size_t bytes, InnerBytes &&inner_bytes,
-                               TensorWrapper *inner, const char *name) {
+inline char *norm_fwd_carve_workspace(Tensor *workspace, const size_t bytes,
+                                      const size_t inner_bytes, TensorWrapper *inner,
+                                      const char *name) {
   if (workspace->data.numel() == 0) {
-    workspace->data.shape = {kNormFwdTemporaryAlignment + bytes + inner_bytes()};
+    workspace->data.shape = {kNormFwdTemporaryAlignment + bytes + inner_bytes};
     workspace->data.dtype = DType::kByte;
     return nullptr;
   }
   const uintptr_t address = reinterpret_cast<uintptr_t>(workspace->data.dptr);
   const size_t padding = (kNormFwdTemporaryAlignment - address % kNormFwdTemporaryAlignment) %
                          kNormFwdTemporaryAlignment;
-  check_norm_workspace(*workspace, padding + bytes + inner_bytes(), name);
+  check_norm_workspace(*workspace, padding + bytes + inner_bytes, name);
   char *start = static_cast<char *>(workspace->data.dptr) + padding;
   *inner = TensorWrapper(start + bytes,
                          std::vector<size_t>{workspace->data.buffer_size_bytes() - padding - bytes},
@@ -134,7 +133,7 @@ void norm_fwd_then_quantize(const NVTE_Norm_Type norm, const Tensor &x, Tensor *
                             1);
   };
   TensorWrapper norm_workspace;
-  char *temporary_ptr = norm_fwd_carve_workspace(workspace, temporary_bytes, norm_workspace_bytes,
+  char *temporary_ptr = norm_fwd_carve_workspace(workspace, temporary_bytes, norm_workspace_bytes(),
                                                  &norm_workspace, name);
   if (temporary_ptr == nullptr) {
     return;
@@ -195,35 +194,38 @@ void norm_fwd_then_quantize(const NVTE_Norm_Type norm, const Tensor &x, Tensor *
   nvte_quantize_v2(temporary.data(), static_cast<NVTETensor>(*z), config, stream);
 }
 
-// Supply workspace-backed statistics to kernels that write them even during inference.
+// Supply workspace-backed statistics to a candidate that writes them during inference.
 template <typename NormFwd>
-void norm_fwd_scratch_stats(const NVTE_Norm_Type norm, const Tensor &x, Tensor *workspace,
+bool norm_fwd_scratch_stats(const NVTE_Norm_Type norm, const Tensor &x, Tensor *workspace,
                             NormFwd &&norm_fwd) {
-  const char *name = norm_op_name(norm, NVTE_Norm_Stage::Forward);
+  const bool layernorm = norm == NVTE_Norm_Type::LayerNorm;
   const size_t rows = x.flat_first_dim();
   const std::vector<size_t> shape{rows};
   const size_t each = DIVUP_TO_MULTIPLE(rows * sizeof(float), kNormFwdTemporaryAlignment);
-  const size_t scratch = (norm == NVTE_Norm_Type::LayerNorm ? 2 : 1) * each;
-  const auto inner_workspace_bytes = [&]() -> size_t {
-    TensorWrapper mu(nullptr, shape, DType::kFloat32);
-    TensorWrapper rsigma(nullptr, shape, DType::kFloat32);
-    TensorWrapper inner;
-    norm_fwd(convertNVTETensorCheck(mu.data()), convertNVTETensorCheck(rsigma.data()),
-             convertNVTETensorCheck(inner.data()));
-    return std::max<size_t>(convertNVTETensorCheck(inner.data())->data.buffer_size_bytes(), 1);
-  };
+  const size_t scratch = (layernorm ? 2 : 1) * each;
+
+  TensorWrapper mu(nullptr, shape, DType::kFloat32);
+  TensorWrapper rsigma(nullptr, shape, DType::kFloat32);
   TensorWrapper inner;
-  char *scratch_ptr =
-      norm_fwd_carve_workspace(workspace, scratch, inner_workspace_bytes, &inner, name);
+  Tensor *mu_tensor = layernorm ? convertNVTETensorCheck(mu.data()) : nullptr;
+  Tensor *rsigma_tensor = convertNVTETensorCheck(rsigma.data());
+  if (!norm_fwd(mu_tensor, rsigma_tensor, convertNVTETensorCheck(inner.data()))) {
+    return false;
+  }
+
+  const size_t inner_bytes =
+      std::max<size_t>(convertNVTETensorCheck(inner.data())->data.buffer_size_bytes(), 1);
+  char *scratch_ptr = norm_fwd_carve_workspace(workspace, scratch, inner_bytes, &inner,
+                                               norm_op_name(norm, NVTE_Norm_Stage::Forward));
   if (scratch_ptr == nullptr) {
-    return;
+    return true;
   }
   // The layout: rsigma first, then mu for LayerNorm.
-  TensorWrapper rsigma(scratch_ptr, shape, DType::kFloat32);
-  TensorWrapper mu(norm == NVTE_Norm_Type::LayerNorm ? scratch_ptr + each : nullptr, shape,
-                   DType::kFloat32);
-  norm_fwd(convertNVTETensorCheck(mu.data()), convertNVTETensorCheck(rsigma.data()),
-           convertNVTETensorCheck(inner.data()));
+  rsigma_tensor->data.dptr = scratch_ptr;
+  if (layernorm) {
+    mu_tensor->data.dptr = scratch_ptr + each;
+  }
+  return norm_fwd(mu_tensor, rsigma_tensor, convertNVTETensorCheck(inner.data()));
 }
 
 }  // namespace normalization

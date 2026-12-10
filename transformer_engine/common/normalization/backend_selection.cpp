@@ -18,6 +18,21 @@ namespace normalization {
 
 namespace {
 
+// A call, as the decision tables see it. The backward has no output format (kHighPrecision).
+struct NormCase {
+  NVTE_Norm_Type norm;
+  NVTE_Norm_Stage stage;
+  NormFwdFormat format;
+  bool swizzled;  // MXFP8 scales in the GEMM-swizzled layout
+  size_t rows;
+  size_t cols;
+  DType itype;        // input type
+  DType wtype;        // weight type
+  bool reserved_sms;  // the call may use fewer SMs than the device has (SM margin)
+  DType otype;        // forward output or backward incoming gradient type
+};
+
+// Forward rules apply only to RMSNorm. LayerNorm forward has a fixed backend order.
 // Each architecture has two ordered rule lists. The first matching rule sets the preference
 // for CuTeDSL over the other backends or for cuDNN over native CUDA. A list without a match
 // prefers its backend. See benchmarks/normalization for the shape benchmarks.
@@ -149,17 +164,6 @@ struct Table {
 
 const std::vector<Table> &tables() {
   constexpr auto LN = NVTE_Norm_Type::LayerNorm;
-  constexpr auto RMS = NVTE_Norm_Type::RMSNorm;
-  const auto prefer_narrow_bf16 = [](NVTE_Norm_Type norm, size_t max_cols) -> Rule {
-    return prefer(kFwd)
-        .only(kHP)
-        .only(norm)
-        .bf16_to(DType::kBFloat16)
-        .rows(4096, kAnySize)
-        .cols(256, max_cols)
-        .cols_multiple(128)
-        .sm_archs(100, 100);
-  };
   const auto cutedsl_rules = [](std::initializer_list<Rule> arch_rules) {
     std::vector<Rule> rules = {
         prefer(kFwd).cols_not_multiple(32),
@@ -180,7 +184,6 @@ const std::vector<Table> &tables() {
        cutedsl_rules({
            prefer(kBwd).only(LN).rows(129, kAnySize).cols(65537, kAnySize),
            avoid(kFwd).only(kHP).rows(1024, kAnySize).cols(0, 1024),
-           avoid(kFwd).only(kHP).only(LN).rows(0, 1023).cols(2049, 3071),
            avoid(kFwd).only(kHP).rows(0, 128).cols(28673, kAnySize),
            avoid(kFwd).only(kHP).cols(98305, kAnySize),
            avoid(kFwd).only(kHPAmax | kFP8Delayed | kFP8Current).rows(4096, kAnySize).cols(0, 1024),
@@ -191,8 +194,6 @@ const std::vector<Table> &tables() {
            avoid(kBwdAdd).rows(0, 128).cols(65536, kAnySize),
        }),
        {
-           // FP32 LayerNorm is sensitive to cancellation in cuDNN's variance calculation.
-           avoid(kFwd).only(LN).fp32(true),
            avoid(kBwd).cols_not_multiple(128),
            avoid(kBwdAdd).cols_not_multiple(128),
            avoid(kBwd).only(LN).cols(65537, kAnySize),
@@ -200,19 +201,22 @@ const std::vector<Table> &tables() {
            avoid(kBwdAdd).cols(9216, kAnySize),
            avoid(kBwd).rows(512, kAnySize).cols(769, 1024),
            avoid(kFwd).only(kHPAmax).cols(0, 4096),
-           avoid(kFwd).only(kHPAmax).only(LN).cols(0, 8192),
            avoid(kFwd).only(kFP8Delayed).rows(0, 1024).cols(0, 1024),
-           avoid(kFwd).only(kFP8Delayed).only(RMS).rows(0, 16384).cols(0, 512),
-           avoid(kFwd).only(kHP).only(RMS).rows(65, 1024).cols(0, 1024),
-           avoid(kFwd).only(kHP).only(LN).rows(65, 1024).cols(513, 1024),
+           avoid(kFwd).only(kFP8Delayed).rows(0, 16384).cols(0, 512),
+           avoid(kFwd).only(kHP).rows(65, 1024).cols(0, 1024),
        }},
       {100,
        107,
        cutedsl_rules({
            prefer(kFwd).only(kHP).cols_not_multiple(128).cols(2560, kAnySize),
            // Prefer CuTeDSL for narrow BF16 rows when it is within 3% of the fastest backend.
-           prefer_narrow_bf16(RMS, 1024),
-           prefer_narrow_bf16(LN, 768),
+           prefer(kFwd)
+               .only(kHP)
+               .bf16_to(DType::kBFloat16)
+               .rows(4096, kAnySize)
+               .cols(256, 1024)
+               .cols_multiple(128)
+               .sm_archs(100, 100),
            prefer(kFwd)
                .only(kFP8Current)
                .bf16_to(DType::kFloat8E4M3)
@@ -223,7 +227,6 @@ const std::vector<Table> &tables() {
            avoid(kFwd).only(kHP).rows(768, kAnySize).cols(0, 1023),
            avoid(kFwd).only(kHP).rows(8192, kAnySize).cols(0, 2047),
            avoid(kFwd).only(kHP).cols(28673, kAnySize),
-           avoid(kFwd).only(kHP).only(LN).rows(0, 1023).cols(2049, 3071),
            avoid(kFwd)
                .only(kHP)
                .fp32(false)
@@ -246,14 +249,12 @@ const std::vector<Table> &tables() {
                .sm_archs(100, 100),
            avoid(kFwd)
                .only(kFP8Delayed)
-               .only(RMS)
                .fp32(false)
                .rows(1024, kAnySize)
                .cols(32768, 32768)
                .sm_archs(100, 100),
            avoid(kFwd)
                .only(kFP8Delayed)
-               .only(RMS)
                .fp32(false)
                .cols_multiple(1024)
                .rows(4096, kAnySize)
@@ -263,25 +264,19 @@ const std::vector<Table> &tables() {
                .only(kHPAmax | kFP8Delayed | kFP8Current | kNVFP4)
                .rows(4096, kAnySize)
                .cols(0, 1024),
-           avoid(kFwd).only(kMXFP8Row).only(RMS).rows(16384, kAnySize).cols(0, 1024),
+           avoid(kFwd).only(kMXFP8Row).rows(16384, kAnySize).cols(0, 1024),
            prefer(kFwd).only(kMXFP8Col).swizzled_scales(true).rows(0, 127).cols(0, 8192),
            avoid(kFwd).only(kMXFP8Col).rows(0, 511),
-           avoid(kFwd).only(kMXFP8Col).only(LN).swizzled_scales(true).rows(0, 8191),
-           avoid(kFwd).only(kMXFP8Col).only(LN).swizzled_scales(true).cols(9217, kAnySize),
            prefer(kBwd).rows(768, 2047).cols(0, 2047),
            avoid(kBwd).rows(0, 2047),
            avoid(kBwdAdd).rows(0, 128).cols(0, 8192),
        }),
        {
-           // cuDNN's LayerNorm computes the variance as E[x^2] - E[x]^2, whose relative error is
-           // about (mean / standard deviation)^2 * 2^-24: within the precision of 16-bit inputs up
-           // to a ratio of a few hundred, but not of FP32 ones.
-           avoid(kFwd).only(LN).fp32(true),
            avoid(kBwd).cols_not_multiple(128),
            avoid(kBwdAdd).cols_not_multiple(128),
            avoid(kFwd).only(kHPAmax).cols(0, 4096),
-           avoid(kFwd).only(kFP8Delayed).only(RMS).rows(0, 16384).cols(0, 1024),
-           avoid(kFwd).only(kMXFP8Col).only(RMS).swizzled_scales(false).rows(512, kAnySize),
+           avoid(kFwd).only(kFP8Delayed).rows(0, 16384).cols(0, 1024),
+           avoid(kFwd).only(kMXFP8Col).swizzled_scales(false).rows(512, kAnySize),
        }},
   };
   return t;
@@ -311,25 +306,18 @@ bool prefer_bf16_with_margin(const NormCase &c, int arch) {
   }
   if (c.stage != kFwd || c.format != NormFwdFormat::kHighPrecision) return false;
 
-  const bool layernorm = c.norm == NVTE_Norm_Type::LayerNorm;
-  // Above 4096 columns, prefer LayerNorm's full-warp tiles. The half-warp layout can be slower.
-  if (layernorm && c.cols > 4096 && c.cols % 256 != 0) return false;
-
   // cuDNN can select a slower forward kernel for partial row groups.
   const size_t row_alignment = c.cols <= 1024 ? 4 : 2;
   if (c.rows >= 512 && c.rows % row_alignment != 0 && c.cols >= 512 && c.cols <= 8192) {
     return true;
   }
   if (c.rows >= 128 && c.rows <= 2048 && c.cols >= 1024 && c.cols <= 8192) {
-    return layernorm || c.rows < 1024 || c.cols <= 3584 || c.cols >= 5120;
+    return c.rows < 1024 || c.cols <= 3584 || c.cols >= 5120;
   }
   if (c.rows < 8192 || c.cols < 4096) return false;
-  if (layernorm) return c.cols <= 4608 || (c.cols >= 6144 && c.cols <= 8192);
   return (c.cols <= 6144 && (c.rows < 16384 || c.cols >= 5120)) ||
          (c.cols >= 7680 && c.cols <= 16384);
 }
-
-}  // namespace
 
 bool cutedsl_preferred(const NormCase &c, bool zero_centered_gamma) {
   // CuTeDSL forward kernels access each row in vectors of eight values.
@@ -345,6 +333,8 @@ bool cudnn_preferred(const NormCase &c) {
   const Table *t = table_of(arch);
   return t != nullptr && decide(t->cudnn, c, arch);
 }
+
+}  // namespace
 
 NormFwdFormat norm_fwd_format(const Tensor &z) {
   if (is_mxfp8_scaling(z.scaling_mode)) {

@@ -26,11 +26,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <mutex>
+#include <exception>
 #include <optional>
-#include <shared_mutex>
 #include <string>
-#include <unordered_map>
 
 #include "../common.h"
 #include "../tvm_ffi_bridge.h"
@@ -175,55 +173,22 @@ struct NormBwdConfig {
     }
   }
 
-  // The kernel, compiled on first use and cached, or nothing (with the reason in *reason).
-  std::optional<NormBwdKernel> get_kernel(std::string *reason) const {
-    tvm_ffi_bridge::TVMFFICentral &central = tvm_ffi_bridge::TVMFFICentral::getInstance();
-    if (!central.get_tvm_ffi_available()) {
-      *reason = "the TVM-FFI library or the CuTeDSL Python package could not be loaded.";
-      return std::nullopt;
-    }
-    // Process lifetime, like TVMFFIConfigCache: cached functions must not be destroyed during
-    // static teardown.
-    static auto *mutex = new std::shared_mutex();
-    static auto *cache = new std::unordered_map<uint64_t, std::optional<NormBwdKernel>>();
-    const uint64_t id = to_id();
-    std::optional<NormBwdKernel> kernel;
-    bool found = false;
-    {
-      std::shared_lock<std::shared_mutex> read_lock(*mutex);
-      auto it = cache->find(id);
-      if (it != cache->end()) {
-        kernel = it->second;
-        found = true;
-      }
-    }
-    if (!found) {
-      std::unique_lock<std::shared_mutex> write_lock(*mutex);
-      auto it = cache->find(id);
-      if (it != cache->end()) {
-        kernel = it->second;
-      } else {
-        int64_t code = 0;
-        auto function = central.load_tvm_ffi_function(*this, to_key(), &code);
-        if (function.has_value()) {
-          kernel = NormBwdKernel{*function,
-                                 static_cast<uint32_t>((code >> 16) & 0xFFFF),
-                                 static_cast<uint32_t>((code >> 8) & 0xFF),
-                                 static_cast<uint32_t>(code & 0xFF),
-                                 variant == NormBwdVariant::kSplitGradients,
-                                 static_cast<uint32_t>((code >> 32) & 0xFF),
-                                 (code & (INT64_C(1) << 40)) != 0};
-        }
-        cache->emplace(id, kernel);
-      }
-    }
-    if (!kernel.has_value() || kernel->rows_per_cta == 0 || kernel->ctas_per_cluster == 0 ||
-        kernel->ctas_per_sm == 0) {
-      *reason = "no kernel could be compiled for configuration " + to_key() +
-                " (see the transformer_engine.cutedsl log).";
-      return std::nullopt;
-    }
-    return kernel;
+  const NormBwdKernel *get_kernel() const {
+    static auto &cache = tvm_ffi_bridge::TVMFFIKernelCache<NormBwdKernel>::create();
+    return cache.get_or_load_with_metadata(
+        *this, [&](const tvm::ffi::Function &fn, int64_t code) -> std::optional<NormBwdKernel> {
+          NormBwdKernel kernel{fn,
+                               static_cast<uint32_t>((code >> 16) & 0xFFFF),
+                               static_cast<uint32_t>((code >> 8) & 0xFF),
+                               static_cast<uint32_t>(code & 0xFF),
+                               variant == NormBwdVariant::kSplitGradients,
+                               static_cast<uint32_t>((code >> 32) & 0xFF),
+                               (code & (INT64_C(1) << 40)) != 0};
+          if (kernel.rows_per_cta == 0 || kernel.ctas_per_cluster == 0 || kernel.ctas_per_sm == 0) {
+            return std::nullopt;
+          }
+          return kernel;
+        });
   }
 };
 
@@ -310,15 +275,24 @@ inline std::optional<NormBwdKernel> get_norm_bwd_cutedsl_kernel(
   if (!config.has_value()) {
     return std::nullopt;
   }
-  auto kernel = config->get_kernel(reason);
-  if (!kernel.has_value() && config->variant != NormBwdVariant::kDefault) {
+  const NormBwdKernel *kernel = config->get_kernel();
+  if (kernel == nullptr && config->variant != NormBwdVariant::kDefault) {
     config->variant = NormBwdVariant::kDefault;
-    kernel = config->get_kernel(reason);
+    kernel = config->get_kernel();
   }
-  if (kernel.has_value()) {
-    kernel->resident_grid = variant == NormBwdVariant::kResident;
+  if (kernel == nullptr) {
+    if (tvm_ffi_bridge::TVMFFICentral::getInstance().get_tvm_ffi_available()) {
+      *reason = "no kernel could be compiled for configuration " + config->to_key() +
+                " (see the transformer_engine.cutedsl log).";
+    } else {
+      *reason = "the TVM-FFI library or the CuTeDSL Python package could not be loaded.";
+    }
+    return std::nullopt;
   }
-  return kernel;
+  // The default and resident variants share a cache entry but use different grid caps.
+  NormBwdKernel launch = *kernel;
+  launch.resident_grid = variant == NormBwdVariant::kResident;
+  return launch;
 }
 
 // Bytes of the FP32 partial sums in the workspace.

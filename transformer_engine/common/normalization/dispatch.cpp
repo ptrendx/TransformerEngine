@@ -185,8 +185,7 @@ void norm_fwd_dispatch(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma
              " output is not supported on compute capability ", sm_arch / 10, ".", sm_arch % 10,
              sm_arch == 90 ? " (Hopper)" : "", "; it requires compute capability 10.0 or newer.");
   if (x.flat_first_dim() == 0) {
-    // Nothing to normalize (and no kernel launches for an empty grid). The statistics of zero rows
-    // have no data, so they would look absent: the scratch statistics would recurse.
+    // Nothing to normalize (and no kernel launches for an empty grid).
     if (workspace->data.numel() == 0) {
       workspace->data.shape = {1};
       workspace->data.dtype = DType::kByte;
@@ -197,17 +196,15 @@ void norm_fwd_dispatch(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma
   std::string cutedsl_reason;
   for (const NormRoute route : norm_fwd_routes(norm, x, gamma, *z, stats, zero_centered_gamma,
                                                multiprocessorCount, config)) {
-    if (!stats && route_writes_stats(route)) {
-      norm_fwd_scratch_stats(
-          norm, x, workspace, [&](Tensor *scratch_mu, Tensor *scratch_rsigma, Tensor *inner) {
-            Tensor *stats_mu = norm == NVTE_Norm_Type::LayerNorm ? scratch_mu : mu;
-            norm_fwd_dispatch(norm, x, gamma, beta, epsilon, z, stats_mu, scratch_rsigma, inner,
-                              multiprocessorCount, zero_centered_gamma, config, stream);
-          });
-      return;
-    }
-    if (norm_fwd_route(route, norm, x, gamma, beta, epsilon, z, mu, rsigma, workspace,
-                       multiprocessorCount, zero_centered_gamma, config, stream, &cutedsl_reason)) {
+    const auto try_route = [&](Tensor *route_mu, Tensor *route_rsigma, Tensor *route_workspace) {
+      return norm_fwd_route(route, norm, x, gamma, beta, epsilon, z, route_mu, route_rsigma,
+                            route_workspace, multiprocessorCount, zero_centered_gamma, config,
+                            stream, &cutedsl_reason);
+    };
+    const bool ran = !stats && route_writes_stats(route)
+                         ? norm_fwd_scratch_stats(norm, x, workspace, try_route)
+                         : try_route(mu, rsigma, workspace);
+    if (ran) {
       return;
     }
   }

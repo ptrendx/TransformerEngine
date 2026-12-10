@@ -17,12 +17,8 @@
 #include <tvm/ffi/function.h>
 
 #include <cstdint>
-#include <memory>
-#include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <string>
-#include <unordered_map>
 
 #include "../common.h"
 #include "../tvm_ffi_bridge.h"
@@ -112,31 +108,9 @@ struct NormFwdConfig {
   }
 
   const NormFwdKernel *get_kernel() const {
-    auto &central = tvm_ffi_bridge::TVMFFICentral::getInstance();
-    if (!central.get_cutedsl_backend_enabled()) {
-      return nullptr;
-    }
-    // Process lifetime, as in TVMFFIConfigCache. The returned entries are immutable apart
-    // from their per-device CTA budgets and remain valid across map rehashes.
-    static auto *mutex = new std::shared_mutex;
-    static auto *cache = new std::unordered_map<uint64_t, std::unique_ptr<NormFwdKernel>>;
-    const uint64_t id = to_id();
-    {
-      std::shared_lock<std::shared_mutex> lock(*mutex);
-      auto it = cache->find(id);
-      if (it != cache->end()) {
-        return it->second.get();
-      }
-    }
-    std::unique_lock<std::shared_mutex> lock(*mutex);
-    auto it = cache->find(id);
-    if (it == cache->end()) {
-      int64_t launch_code = 0;
-      auto fn = central.load_tvm_ffi_function(*this, &launch_code);
-      it = cache->emplace(id, fn ? std::make_unique<NormFwdKernel>(*fn, launch_code) : nullptr)
-               .first;
-    }
-    return it->second.get();
+    static auto &cache = tvm_ffi_bridge::TVMFFIKernelCache<NormFwdKernel>::create();
+    return cache.get_or_load_with_metadata(
+        *this, [](const tvm::ffi::Function &fn, int64_t code) { return NormFwdKernel(fn, code); });
   }
 
   // Globally unique TVM-FFI registry key of the compiled kernel.
@@ -350,8 +324,12 @@ inline const NormFwdKernel *get_norm_fwd_cutedsl_kernel(
     kernel = (*config)->get_kernel();
   }
   if (kernel == nullptr) {
-    *reason = "no kernel could be compiled for configuration " + (*config)->to_key() +
-              " (see the transformer_engine.cutedsl log).";
+    if (tvm_ffi_bridge::TVMFFICentral::getInstance().get_tvm_ffi_available()) {
+      *reason = "no kernel could be compiled for configuration " + (*config)->to_key() +
+                " (see the transformer_engine.cutedsl log).";
+    } else {
+      *reason = "the TVM-FFI library or the CuTeDSL Python package could not be loaded.";
+    }
   }
   return kernel;
 }

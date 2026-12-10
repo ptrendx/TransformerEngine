@@ -249,8 +249,6 @@ namespace tvm_ffi_bridge {
 // This prevents cached tvm::ffi::Function handles from being destroyed during
 // static teardown, when Python or TVM-FFI runtime state may already have been
 // finalized. The OS reclaims the allocation when the process exits.
-class TVMFFIConfigCache;
-
 namespace detail {
 template <typename, typename = void>
 struct is_lazyloadable_config : std::false_type {};
@@ -272,12 +270,7 @@ class TVMFFICentral {
   }
 
   template <typename Config>
-  std::optional<tvm::ffi::Function> load_tvm_ffi_function(const Config &cfg,
-                                                          int64_t *launch_metadata = nullptr) {
-    static_assert(
-        detail::is_lazyloadable_config<Config>::value,
-        "Config must define `std::string to_key() const` and "
-        "`retrieve_func_from_python(const std::string&) const` returning bool or int64_t.");
+  std::optional<tvm::ffi::Function> load_tvm_ffi_function(const Config &cfg) {
     if (!cutedsl_backend_enabled_.load(std::memory_order_relaxed)) {
       return std::nullopt;
     }
@@ -293,7 +286,7 @@ class TVMFFICentral {
       return std::nullopt;
     }
     const std::string key = cfg.to_key();
-    auto fn = load_tvm_ffi_function(cfg, key, launch_metadata);
+    auto fn = load_tvm_ffi_function(cfg, key, nullptr);
     if (!fn) {
       report_not_chosen("no TVM-FFI kernel is registered for config `", key, "`.");
     }
@@ -304,6 +297,10 @@ class TVMFFICentral {
   template <typename Config>
   std::optional<tvm::ffi::Function> load_tvm_ffi_function(const Config &cfg, const std::string &key,
                                                           int64_t *launch_metadata) {
+    static_assert(
+        detail::is_lazyloadable_config<Config>::value,
+        "Config must define `std::string to_key() const` and "
+        "`retrieve_func_from_python(const std::string&) const` returning bool or int64_t.");
     int64_t registration = 0;
     {
       PythonGCPause gc_pause;
@@ -449,57 +446,72 @@ class TVMFFICentral {
   MoveErrorFn move_error_ = nullptr;
 };
 
-// A utility class that each Config struct can use to cache the registered TVM-FFI functions
-// via `to_id` method, where an id is a unique integer that represents a specific config.
-// Defined after TVMFFICentral because get_or_load names it.
-//
-class TVMFFIConfigCache {
+// Cache kernels by a config's uint64_t (or narrower) to_id(). Empty entries cache unsupported
+// configurations. Entries live until process exit, and their addresses survive map rehashes.
+template <typename Kernel>
+class TVMFFIKernelCache {
  public:
-  static TVMFFIConfigCache &create() { return *new TVMFFIConfigCache(); }
+  static TVMFFIKernelCache &create() { return *new TVMFFIKernelCache(); }
 
-  // Lazy-load the CuTeDSL function for this config and cache the result.
-  // Returns std::nullopt if the config is unsupported or CuTeDSL backend is disabled.
-  // This requires the config to have a `uint64_t to_id() const` (or narrower) method, which
-  // returns an unique identifier among all configs of this type.
+  // Function-only callers use the bridge's existing fallback reporting.
   template <typename Config>
   std::optional<tvm::ffi::Function> get_or_load(const Config &cfg) {
     TVMFFICentral &central = TVMFFICentral::getInstance();
-    // Checked ahead of the cache so that toggling the backend off still disables
-    // already-resolved configs.
-    if (!central.get_cutedsl_backend_enabled()) {
-      return std::nullopt;
+    const auto *fn = get_or_load(cfg, central, [&] { return central.load_tvm_ffi_function(cfg); });
+    return fn ? std::optional<tvm::ffi::Function>{*fn} : std::nullopt;
+  }
+
+  // Build an entry from the function and launch metadata. The caller handles fallback reporting
+  // so it can try multiple configurations first. Do not cache transient backend unavailability.
+  template <typename Config, typename MakeKernel>
+  const Kernel *get_or_load_with_metadata(const Config &cfg, MakeKernel make_kernel) {
+    TVMFFICentral &central = TVMFFICentral::getInstance();
+    if (!central.get_tvm_ffi_available()) {
+      return nullptr;
     }
-    // Otherwise try the cache first, and ask Python to compile/register the kernel if not found.
+    return get_or_load(cfg, central, [&]() -> std::optional<Kernel> {
+      int64_t launch_metadata = 0;
+      auto fn = central.load_tvm_ffi_function(cfg, cfg.to_key(), &launch_metadata);
+      if (!fn) {
+        return std::nullopt;
+      }
+      return make_kernel(*fn, launch_metadata);
+    });
+  }
+
+ private:
+  TVMFFIKernelCache() = default;
+  ~TVMFFIKernelCache() = default;
+
+  template <typename Config, typename LoadKernel>
+  const Kernel *get_or_load(const Config &cfg, const TVMFFICentral &central, LoadKernel load) {
+    // A runtime disable applies to cached entries too.
+    if (!central.get_cutedsl_backend_enabled()) {
+      return nullptr;
+    }
     const uint64_t id = cfg.to_id();
     {
       std::shared_lock<std::shared_mutex> read_lock(mutex_);
       auto it = map_.find(id);
       if (it != map_.end()) {
-        return it->second;
+        return it->second ? &*it->second : nullptr;
       }
     }
 
     std::unique_lock<std::shared_mutex> write_lock(mutex_);
-    // After I grab the write lock, check again in case another thread already loaded it.
+    // Another thread may have loaded this config while we waited for the write lock.
     auto it = map_.find(id);
-    if (it != map_.end()) {
-      // Another thread must have loaded it before I obtained the write lock, so just return it.
-      return it->second;
+    if (it == map_.end()) {
+      it = map_.emplace(id, load()).first;
     }
-
-    // No other thread has loaded it, and none can load it now while I hold the write lock.
-    std::optional<tvm::ffi::Function> fn = central.load_tvm_ffi_function(cfg);
-    map_.emplace(id, fn);
-    return fn;
+    return it->second ? &*it->second : nullptr;
   }
 
- private:
-  TVMFFIConfigCache() = default;
-  ~TVMFFIConfigCache() = default;
-
   std::shared_mutex mutex_;
-  std::unordered_map<uint64_t, std::optional<tvm::ffi::Function>> map_;
+  std::unordered_map<uint64_t, std::optional<Kernel>> map_;
 };
+
+using TVMFFIConfigCache = TVMFFIKernelCache<tvm::ffi::Function>;
 
 // Optionally warn or fail when CuTeDSL kernels are not chosen based on NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN.
 template <typename... Args>
