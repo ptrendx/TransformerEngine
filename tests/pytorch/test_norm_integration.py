@@ -513,6 +513,52 @@ def test_fp32_residual_dtype(kind, norm, amp, monkeypatch):
         assert param.grad.dtype == param.dtype
 
 
+@pytest.mark.parametrize("norm", ["LayerNorm", "RMSNorm"])
+def test_fp32_residual_autocast_odd_width(norm, monkeypatch):
+    """Preserve the FP32 residual through normalization and its backward at width 129."""
+    capability = torch.cuda.get_device_capability()
+    if not cutedsl_enabled or (
+        capability not in SM8X_NORM_CAPABILITIES
+        and capability[0] not in (9, 10)
+        and capability != (12, 0)
+    ):
+        pytest.skip("Requires CuTeDSL normalization forward and backward")
+
+    module = getattr(te, norm)(129, dtype=torch.bfloat16, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(4321)
+    x = torch.randn((37, 129), device="cuda", generator=gen, dtype=torch.float32)
+    if norm == "LayerNorm":
+        # Pair deviations around an exactly representable mean to stress the variance calculation.
+        deviations = (x[:, :64] * 8192).round() / 8192
+        x[:, :64] = 1024 + deviations
+        x[:, 64:128] = 1024 - deviations
+        x[:, -1] = 1024
+    x.requires_grad_()
+    x_ref = x.detach().double().requires_grad_()
+    dz = torch.randn(x.shape, device=x.device, generator=gen, dtype=torch.float16)
+    recorded = RecordedCalls(monkeypatch)
+    with cudnn_norm_fwd(False):
+        CORE_LIB.nvte_enable_cudnn_norm_bwd(False)
+        with torch.autocast("cuda", dtype=torch.float16):
+            y = module(x)
+        y.backward(dz)
+
+    centered = x_ref - x_ref.mean(dim=-1, keepdim=True) if norm == "LayerNorm" else x_ref
+    y_ref = centered * (centered.square().mean(dim=-1, keepdim=True) + EPS).rsqrt()
+    parameters = tuple(module.parameters())
+    params_ref = [param.detach().double().requires_grad_() for param in parameters]
+    y_ref = y_ref * params_ref[0]
+    if norm == "LayerNorm":
+        y_ref = y_ref + params_ref[1]
+    y_ref.backward(dz.double())
+
+    assert recorded.input_dtypes == [torch.float32]
+    torch.testing.assert_close(y, y_ref.half(), rtol=1e-3, atol=3e-4)
+    torch.testing.assert_close(x.grad, x_ref.grad.float(), rtol=2e-5, atol=3e-5)
+    for param, ref in zip(parameters, params_ref):
+        torch.testing.assert_close(param.grad, ref.grad.to(param.dtype), rtol=8e-3, atol=3e-4)
+
+
 @pytest.mark.parametrize("kind", ["layernorm_linear", "layernorm_mlp", "ops"])
 @pytest.mark.parametrize("norm", ["LayerNorm", "RMSNorm"])
 @pytest.mark.parametrize("fp8", [False, True])
