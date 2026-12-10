@@ -26,6 +26,7 @@ extern "C" {
  *
  * Normalize over the last dimension H. N is the product of the preceding dimensions.
  * x, gamma and a high-precision z may use different FP32, FP16 or BF16 dtypes where supported.
+ * If a high-precision z has an amax buffer, it accumulates the maximum absolute stored value.
  * beta must have the same dtype as gamma.
  * Pass empty mu and rsigma tensors to omit statistics for inference.
  *
@@ -125,6 +126,7 @@ void nvte_layernorm_bwd(const NVTETensor dz, const NVTETensor x, const NVTETenso
  *
  * Normalize over the last dimension H. N is the product of the preceding dimensions.
  * x, gamma and a high-precision z may use different FP32, FP16 or BF16 dtypes where supported.
+ * If a high-precision z has an amax buffer, it accumulates the maximum absolute stored value.
  * Pass an empty rsigma tensor to omit statistics for inference.
  *
  * Quantized output uses the default quantization options (see nvte_rmsnorm_fwd_v2).

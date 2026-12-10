@@ -714,6 +714,43 @@ std::vector<QuantCase> make_nvfp4_cases() {
 
 class NormFP8TestSuite : public ::testing::TestWithParam<QuantCase> {};
 
+TEST(NormAmaxTest, HighPrecisionAccumulation) {
+  constexpr size_t rows = 128;
+  for (const CudnnUse backend : {CudnnUse::kForced, CudnnUse::kDisabled}) {
+    const bool cudnn = backend == CudnnUse::kForced;
+    if (!cudnn && (!cutedsl_backend_enabled() || !cutedsl_runs_on_device())) continue;
+    const DisableCuTeDSL disable_cutedsl(cudnn);
+    const CudnnNormSelection selection(backend);
+    const size_t cols = cudnn ? 4096 : 129;
+    const DType input_dtype = cudnn ? DType::kBFloat16 : DType::kFloat32;
+    for (const NormType norm : {NormType::LayerNorm, NormType::RMSNorm}) {
+      SCOPED_TRACE(normToString.at(norm) + " width " + std::to_string(cols));
+      auto [x, gamma, beta] = NormInputs(norm, rows, cols, input_dtype, DType::kBFloat16);
+      auto [mu, rsigma] = NormStats(norm, rows);
+      Tensor out("out", std::vector<size_t>{rows, cols}, DType::kBFloat16);
+      Tensor amax("amax", std::vector<size_t>{1}, DType::kFloat32);
+      const NVTEBasicTensor param = {amax.rowwise_dptr(), kNVTEFloat32, amax.shape()};
+      nvte_set_tensor_param_v2(out.data(), kNVTEAmax, &param, sizeof(param));
+
+      for (const float previous : {0.f, kLargeAmax}) {
+        *amax.rowwise_cpu_dptr<float>() = previous;
+        amax.from_cpu();
+        run_norm_fwd(norm, x, gamma, beta, 1e-5f, out, mu, rsigma, sm_count(), false);
+        out.to_cpu();
+        amax.to_cpu();
+        const auto *values = out.rowwise_cpu_dptr<bf16>();
+        float output_max = 0.f;
+        for (size_t i = 0; i < rows * cols; ++i) {
+          output_max = std::max(output_max, std::abs(static_cast<float>(values[i])));
+        }
+        ASSERT_GT(output_max, 0.f);
+        ASSERT_LT(output_max, kLargeAmax);
+        EXPECT_EQ(*amax.rowwise_cpu_dptr<float>(), std::max(previous, output_max));
+      }
+    }
+  }
+}
+
 TEST(NormFP8Test, TensorScalingOnAda) {
   if (!cutedsl_backend_enabled() || getDeviceComputeCapability() != 89) {
     GTEST_SKIP() << "Requires CuTeDSL on compute capability 8.9";

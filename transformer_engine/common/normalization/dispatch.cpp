@@ -117,11 +117,14 @@ bool norm_fwd_route(NormRoute route, NVTE_Norm_Type norm, const Tensor &x, const
       if (plan == nullptr) {
         return false;
       }
-      // cuDNN overwrites the FP8 amax. Stage it in the workspace, then reduce it into z's
-      // accumulated amax as required by the C API.
+      // Both the cuDNN FP8 graph and the standalone high-precision amax reduction overwrite
+      // their destination. Stage the local maximum before accumulating it into the caller's amax.
       constexpr size_t kAmaxSlotBytes = 16;
-      const bool amax_slot = backend == NVTE_Norm_Backend::Cudnn && is_fp8_dtype(z->data.dtype) &&
-                             z->scaling_mode == NVTE_DELAYED_TENSOR_SCALING;
+      const bool high_precision_amax = is_high_precision_dtype(z->data.dtype) && z->amax.dptr;
+      const bool amax_slot =
+          backend == NVTE_Norm_Backend::Cudnn &&
+          (high_precision_amax ||
+           (is_fp8_dtype(z->data.dtype) && z->scaling_mode == NVTE_DELAYED_TENSOR_SCALING));
       const size_t plan_bytes = product(plan->getWorkspaceShape());
       const size_t slot_offset = DIVUP_TO_MULTIPLE(plan_bytes, kAmaxSlotBytes);
       const size_t bytes = amax_slot ? slot_offset + kAmaxSlotBytes : plan_bytes;
@@ -145,15 +148,13 @@ bool norm_fwd_route(NormRoute route, NVTE_Norm_Type norm, const Tensor &x, const
                     reinterpret_cast<void *>(const_cast<float *>(&epsilon)), rsigma->data.dptr,
                     workspace->data.dptr, stream);
       if (amax_slot && z->amax.dptr != nullptr) {
+        if (high_precision_amax) {
+          TensorWrapper local_amax;
+          local_amax.set_amax(z_plan.amax.dptr, DType::kFloat32, std::vector<size_t>{1});
+          nvte_compute_amax(static_cast<NVTETensor>(*z), local_amax.data(), stream);
+        }
         reduce_amax(static_cast<float *>(z->amax.dptr),
                     static_cast<const float *>(z_plan.amax.dptr), stream);
-      }
-      if (backend == NVTE_Norm_Backend::Cudnn && !is_fp8_dtype(z->data.dtype) &&
-          z->amax.dptr != nullptr) {
-        // cuDNN's graphs have no amax output for a high-precision tensor.
-        TensorWrapper amax;
-        amax.set_amax(z->amax.dptr, DType::kFloat32, std::vector<size_t>{1});
-        nvte_compute_amax(static_cast<NVTETensor>(*z), amax.data(), stream);
       }
       if (z->has_columnwise_data() && is_tensor_scaling(z->scaling_mode)) {
         norm_fwd_transpose_fp8(z, stream);
