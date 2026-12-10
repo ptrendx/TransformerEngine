@@ -748,7 +748,7 @@ class NormBwdPrimitive(BasePrimitive):
     outer_primitive = None
 
     @staticmethod
-    def abstract(
+    def outer_abstract(
         dz_aval,
         x_aval,
         mu_aval,
@@ -759,9 +759,9 @@ class NormBwdPrimitive(BasePrimitive):
         mesh_resource=None,
     ):
         """
-        bwd inner primitive abstract
+        LayerNorm bwd outer primitive abstract
         """
-        del mesh_resource
+        del zero_centered_gamma, mesh_resource
         rsigma_dtype = dtypes.canonicalize_dtype(rsigma_aval.dtype)
 
         assert dz_aval.shape == x_aval.shape, (
@@ -785,7 +785,30 @@ class NormBwdPrimitive(BasePrimitive):
         dgamma_aval = dbeta_aval = gamma_aval
         if norm_type != NVTE_Norm_Type.LayerNorm:
             dbeta_aval = dbeta_aval.update(shape=(1,))
+        return dx_aval, dgamma_aval, dbeta_aval
 
+    @staticmethod
+    def abstract(
+        dz_aval,
+        x_aval,
+        mu_aval,
+        rsigma_aval,
+        gamma_aval,
+        norm_type,
+        zero_centered_gamma,
+        mesh_resource=None,
+    ):
+        """Describe the inner primitive outputs and workspace."""
+        dx_aval, dgamma_aval, dbeta_aval = NormBwdPrimitive.outer_abstract(
+            dz_aval,
+            x_aval,
+            mu_aval,
+            rsigma_aval,
+            gamma_aval,
+            norm_type,
+            zero_centered_gamma,
+            mesh_resource,
+        )
         (wkspace_info,) = transformer_engine_jax.get_norm_bwd_workspace_sizes(
             x_aval.size // gamma_aval.size,  # batch size
             gamma_aval.size,  # hidden size
@@ -806,14 +829,6 @@ class NormBwdPrimitive(BasePrimitive):
             dbeta_aval,
             wkspace_aval,
         )
-
-    @staticmethod
-    def outer_abstract(*args, **kwargs):
-        """
-        LayerNorm bwd outer primitive abstract
-        """
-        dx_aval, dgamma_aval, dbeta_aval, _ = NormBwdPrimitive.abstract(*args, **kwargs)
-        return dx_aval, dgamma_aval, dbeta_aval
 
     @staticmethod
     def lowering(
@@ -854,16 +869,23 @@ class NormBwdPrimitive(BasePrimitive):
         assert (
             NormBwdPrimitive.inner_primitive is not None
         ), "NormBwdPrimitive.inner_primitive has not been registered"
-        dx, dgamma, dbeta, _ = NormBwdPrimitive.inner_primitive.bind(
-            dz,
-            x,
-            mu,
-            rsigma,
-            gamma,
+
+        bind = partial(
+            NormBwdPrimitive.inner_primitive.bind,
             norm_type=norm_type,
             zero_centered_gamma=zero_centered_gamma,
             mesh_resource=_mesh_resource_snapshot(mesh_resource),
         )
+        try:
+            dx, dgamma, dbeta, _ = bind(dz, x, mu, rsigma, gamma)
+        except transformer_engine_jax._NoNormBackwardBackend:
+            if not (
+                x.dtype == gamma.dtype == jnp.float32 and dz.dtype in (jnp.bfloat16, jnp.float16)
+            ):
+                raise
+            # For FP32 inputs and weights, widening dz preserves its values and allows
+            # the CUDA kernels to run when the workspace query cannot use CuTeDSL.
+            dx, dgamma, dbeta, _ = bind(dz.astype(jnp.float32), x, mu, rsigma, gamma)
         return dx, dgamma, dbeta
 
     @staticmethod
@@ -1218,20 +1240,6 @@ def layernorm_fwd(
         )
         colwise_scale_inv = rowwise_scale_inv
 
-    # cuDNN MXFP8 Norm does not support padding but we enforced padded scale inputs for nvte APIs.
-    # So here we need to slice out the zero tail and reshape it to the unpadded scale shape.
-    # The ScaledTensorFactory takes care of padding when creating the ScaledTensor
-    if quantizer.scaling_mode == ScalingMode.MXFP8_1D_SCALING:
-        rowwise_unpadded_shape, colwise_unpadded_shape = quantizer.get_scale_shapes(
-            x.shape, is_padded=False
-        )
-        rowwise_scale_inv = rowwise_scale_inv.flatten()[
-            : reduce(operator.mul, rowwise_unpadded_shape)
-        ].reshape(rowwise_unpadded_shape)
-        colwise_scale_inv = colwise_scale_inv.flatten()[
-            : reduce(operator.mul, colwise_unpadded_shape)
-        ].reshape(colwise_unpadded_shape)
-
     scaled_tensor = ScaledTensorFactory.create(
         data=rowwise_casted_output,
         scale_inv=rowwise_scale_inv,
@@ -1467,20 +1475,6 @@ def rmsnorm_fwd(
             rowwise_casted_output, (-1, *range(rowwise_casted_output.ndim - 1))
         )
         colwise_scale_inv = rowwise_scale_inv
-
-    # cuDNN MXFP8 Norm does not support padding but we enforced padded scale inputs for nvte APIs.
-    # So here we need to slice out the zero tail and reshape it to the unpadded scale shape.
-    # The ScaledTensorFactory takes care of padding when creating the ScaledTensor
-    if quantizer.scaling_mode == ScalingMode.MXFP8_1D_SCALING:
-        rowwise_unpadded_shape, colwise_unpadded_shape = quantizer.get_scale_shapes(
-            x.shape, is_padded=False
-        )
-        rowwise_scale_inv = rowwise_scale_inv.flatten()[
-            : reduce(operator.mul, rowwise_unpadded_shape)
-        ].reshape(rowwise_unpadded_shape)
-        colwise_scale_inv = colwise_scale_inv.flatten()[
-            : reduce(operator.mul, colwise_unpadded_shape)
-        ].reshape(colwise_unpadded_shape)
 
     scaled_tensor = ScaledTensorFactory.create(
         data=rowwise_casted_output,

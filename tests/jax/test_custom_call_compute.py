@@ -4,6 +4,7 @@
 
 import importlib
 import inspect
+import os
 import warnings
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from utils import (
     pytest_parametrize_wrapper,
     use_jax_gemm,
 )
+from transformer_engine.common import _load_core_library
 from transformer_engine.jax.layernorm import layernorm
 from transformer_engine.jax.layernorm_mlp import layernorm_mlp
 
@@ -442,14 +444,47 @@ def test_flax_norm_output_dtype(explicit_dtype, monkeypatch):
 
 
 @pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
-def test_norm_ffi_output_dtype(norm_type, monkeypatch):
-    """The FFI writes BF16 output from FP32 operands through the registered TE forward."""
-    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "NormFwdPrimitive=true")
-    x = jnp.ones((32, 128), dtype=jnp.float32)
-    gamma = jnp.ones(128, dtype=x.dtype)
-    beta = jnp.zeros_like(gamma) if norm_type == "layernorm" else None
-    y = jit(lambda x, g, b: layernorm(x, g, b, norm_type, out_dtype=jnp.bfloat16))(x, gamma, beta)
-    assert y.block_until_ready().dtype == jnp.bfloat16
+@pytest.mark.parametrize("jit_enabled", [False, True])
+@pytest.mark.parametrize("out_dtype", [jnp.bfloat16, jnp.float16])
+def test_norm_ffi_output_dtype(norm_type, jit_enabled, out_dtype, monkeypatch):
+    """The CUDA normalization FFI supports a 16-bit output and VJP from FP32 operands."""
+    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "NormFwdPrimitive=true,NormBwdPrimitive=true")
+    keys = jax.random.split(jax.random.PRNGKey(0), 4)
+    x = jax.random.normal(keys[0], (32, 128), dtype=jnp.float32)
+    gamma = jax.random.normal(keys[1], (128,), dtype=jnp.float32)
+    beta = (
+        jax.random.normal(keys[2], (128,), dtype=jnp.float32) if norm_type == "layernorm" else None
+    )
+    dz = jax.random.normal(keys[3], x.shape, dtype=jnp.float32).astype(out_dtype)
+    epsilon = 1e-5
+
+    def forward(x, gamma, beta):
+        return layernorm(x, gamma, beta, norm_type, epsilon=epsilon, out_dtype=out_dtype)
+
+    def reference(x, gamma, beta):
+        normalized = x - jnp.mean(x, axis=-1, keepdims=True) if beta is not None else x
+        rsigma = jax.lax.rsqrt(jnp.mean(normalized**2, axis=-1, keepdims=True) + epsilon)
+        y = normalized * rsigma * gamma
+        return (y + beta if beta is not None else y).astype(out_dtype)
+
+    def forward_and_vjp(x, gamma, beta, dz):
+        y, pullback = jax.vjp(forward, x, gamma, beta)
+        return y, pullback(dz)
+
+    run = jit(forward_and_vjp) if jit_enabled else forward_and_vjp
+    set_cutedsl_backend = _load_core_library().nvte_set_cutedsl_backend
+    set_cutedsl_backend(0)
+    try:
+        y, grads = jax.block_until_ready(run(x, gamma, beta, dz))
+    finally:
+        set_cutedsl_backend(int(os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND", "1") != "0"))
+    ref_y, ref_pullback = jax.vjp(reference, x, gamma, beta)
+    assert y.dtype == out_dtype
+    assert_allclose(y, ref_y, dtype=out_dtype)
+    assert jax.tree.structure(grads) == jax.tree.structure((x, gamma, beta))
+    for grad, ref_grad in zip(jax.tree.leaves(grads), jax.tree.leaves(ref_pullback(dz))):
+        assert grad.dtype == ref_grad.dtype == jnp.float32
+        np.testing.assert_allclose(grad, ref_grad, rtol=2e-5, atol=2e-5)
 
 
 def alternating_unit_norm_input(rows, dtype):
@@ -473,6 +508,44 @@ def run_quantized_norm_fwd(norm_type, x, gamma, beta, make_quantizer, epsilon=0.
         return out
 
     return jit(forward)(x, gamma, beta)
+
+
+@pytest.mark.skipif(not is_mxfp8_supported, reason=mxfp8_unsupported_reason)
+@pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
+@pytest.mark.parametrize("layout", [QuantizeLayout.ROWWISE, QuantizeLayout.ROWWISE_COLWISE])
+def test_norm_mxfp8_padded_scales(norm_type, layout, monkeypatch):
+    """The FFI returns logical MXFP8 scales for each requested layout."""
+    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "NormFwdPrimitive=true")
+    cols = jnp.arange(96)
+    x = jnp.broadcast_to(jnp.where(cols % 2 == 0, 1.0, -1.0), (64, 96)).astype(jnp.bfloat16)
+    gamma = jnp.exp2(cols // 32).astype(x.dtype)
+    beta = jnp.zeros_like(gamma) if norm_type == "layernorm" else None
+    scaling_mode = ScalingMode.MXFP8_1D_SCALING
+
+    def make_quantizer():
+        return QuantizerFactory.create(
+            scaling_mode=scaling_mode, q_dtype=jnp.float8_e4m3fn, q_layout=layout
+        )
+
+    out = run_quantized_norm_fwd(norm_type, x, gamma, beta, make_quantizer)
+    # The alternating signs give exact normalization statistics at epsilon zero.
+    ref = make_quantizer().quantize(x * gamma, dq_dtype=jnp.float32)
+    if layout.has_colwise:
+        outputs = (out.rowwise_tensor, out.colwise_tensor)
+        references = (ref.rowwise_tensor, ref.colwise_tensor)
+    else:
+        outputs, references = (out,), (ref,)
+    unpadded_shapes = scaling_mode.get_scale_shape_2x(x.shape, is_padded=False)
+    padded_shapes = scaling_mode.get_scale_shape_2x(x.shape, is_padded=True)
+    for actual, expected, unpadded, padded in zip(
+        outputs, references, unpadded_shapes, padded_shapes
+    ):
+        assert actual.scale_inv.shape == unpadded
+        assert unpadded != padded
+        np.testing.assert_array_equal(
+            actual.scale_inv.view(jnp.uint8), expected.scale_inv.view(jnp.uint8)
+        )
+        np.testing.assert_array_equal(actual.data.view(jnp.uint8), expected.data.view(jnp.uint8))
 
 
 @pytest.mark.skipif(not is_fp8_supported, reason=fp8_unsupported_reason)

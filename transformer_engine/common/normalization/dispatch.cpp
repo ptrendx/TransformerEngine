@@ -18,6 +18,7 @@
 #include "../util/cuda_runtime.h"
 #include "backend_selection.h"
 #include "common.h"
+#include "exception.h"
 #include "norm_bwd_cutedsl.h"
 #include "norm_fwd_cutedsl.h"
 #include "norm_fwd_quantize.h"
@@ -301,15 +302,16 @@ void norm_bwd_dispatch(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, const Tensor 
     set_workspace(*cutedsl_bytes);
     return;
   }
-  NVTE_ERROR(
-      name, ": no backend supports the input type ", to_string(x.data.dtype), ", weight type ",
+  throw NoNormBackwardBackend(concat_strings(
+      __FILE__ ":", __LINE__, " in function ", __func__, ": ", name,
+      ": no backend supports the input type ", to_string(x.data.dtype), ", weight type ",
       to_string(gamma.data.dtype), ", dz type ", to_string(dz.data.dtype),
       add == nullptr ? "" : ", add type ", add == nullptr ? "" : to_string(add->data.dtype),
       zero_centered_gamma && use_zero_centered_gamma_in_weight_dtype()
           ? " with zero-centered gamma in the weight type"
           : "",
       "; ",
-      cutedsl_reason.empty() ? "the CuTeDSL backend is unavailable or disabled." : cutedsl_reason);
+      cutedsl_reason.empty() ? "the CuTeDSL backend is unavailable or disabled." : cutedsl_reason));
 }
 
 void norm_fwd(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma, const Tensor *beta,

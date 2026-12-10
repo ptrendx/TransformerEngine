@@ -6,6 +6,7 @@
 
 #include "../extensions.h"
 #include "cgemm_helper.h"
+#include "common/normalization/exception.h"
 #include "common/util/cuda_runtime.h"
 #include "ffi_collectives.h"  // FfiRequestCliqueHandler (borrowed-comm prepare)
 #include "transformer_engine/gemm.h"
@@ -174,6 +175,8 @@ PYBIND11_MODULE(transformer_engine_jax, m) {
   m.def("get_dbias_quantize_workspace_sizes", &GetDBiasQuantizeWorkspaceSizes);
   m.def("get_norm_fwd_workspace_sizes", &GetNormForwardWorkspaceSizes);
   m.def("get_norm_bwd_workspace_sizes", &GetNormBackwardWorkspaceSizes);
+  pybind11::register_local_exception<normalization::NoNormBackwardBackend>(
+      m, "_NoNormBackwardBackend", PyExc_RuntimeError);
   m.def("get_topk_workspace_sizes", &GetTopkWorkspaceSizes);
   m.def("is_non_nt_fp8_gemm_supported", &nvte_is_non_tn_fp8_gemm_supported);
   m.def("nvte_built_with_cublasmp", &::nvte_built_with_cublasmp);
