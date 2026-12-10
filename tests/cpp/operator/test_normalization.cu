@@ -682,9 +682,9 @@ TEST(NormPlanCacheTest, NativeBackwardWorkspaceTracksAvailableSms) {
   const DisableCuTeDSL disable_cutedsl;
   const CudnnNormSelection cudnn_selection(CudnnUse::kDisabled);
   constexpr size_t rows = 2048, cols = 1024;
-  TensorWrapper x(nullptr, std::vector<size_t>{rows, cols}, DType::kFloat32);
-  TensorWrapper gamma(nullptr, std::vector<size_t>{cols}, DType::kFloat32);
-  TensorWrapper rsigma(nullptr, std::vector<size_t>{rows}, DType::kFloat32);
+  Tensor x("x", std::vector<size_t>{rows, cols}, DType::kFloat32);
+  Tensor gamma("gamma", std::vector<size_t>{cols}, DType::kFloat32);
+  Tensor rsigma("rsigma", std::vector<size_t>{rows}, DType::kFloat32);
   const auto workspace_bytes = [&](int sms) {
     TensorWrapper workspace;
     nvte_rmsnorm_bwd(x.data(), x.data(), rsigma.data(), gamma.data(), x.data(), gamma.data(),
