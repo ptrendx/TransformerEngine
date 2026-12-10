@@ -19,6 +19,7 @@
 #include <tuple>
 #include <typeindex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../common.h"
@@ -256,7 +257,7 @@ class NormalizationPlanRegistry {
 
   using PlanMap =
       std::unordered_map<TupleKeyType, std::unique_ptr<NormalizationPlanBase>, TupleHash>;
-  std::unordered_map<int, PlanMap> normalizationPlanMaps;
+  std::map<std::pair<int, size_t>, PlanMap> normalizationPlanMaps;
 };
 
 using byte = uint8_t;

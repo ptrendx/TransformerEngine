@@ -678,6 +678,26 @@ TEST(NormDeviceTest, CudnnPlansFollowCurrentDevice) {
   }
 }
 
+TEST(NormPlanCacheTest, NativeBackwardWorkspaceTracksAvailableSms) {
+  const DisableCuTeDSL disable_cutedsl;
+  const CudnnNormSelection cudnn_selection(CudnnUse::kDisabled);
+  constexpr size_t rows = 2048, cols = 1024;
+  TensorWrapper x(nullptr, std::vector<size_t>{rows, cols}, DType::kFloat32);
+  TensorWrapper gamma(nullptr, std::vector<size_t>{cols}, DType::kFloat32);
+  TensorWrapper rsigma(nullptr, std::vector<size_t>{rows}, DType::kFloat32);
+  const auto workspace_bytes = [&](int sms) {
+    TensorWrapper workspace;
+    nvte_rmsnorm_bwd(x.data(), x.data(), rsigma.data(), gamma.data(), x.data(), gamma.data(),
+                     workspace.data(), sms, false, nullptr);
+    return workspace.size(0);
+  };
+
+  // The native backward allocates a partial weight gradient for each resident row group.
+  const auto one_sm = workspace_bytes(1);
+  EXPECT_GT(workspace_bytes(2), one_sm);
+  EXPECT_EQ(workspace_bytes(1), one_sm);
+}
+
 TEST(NormDTypeTest, WideBf16LayerNormBackwardMetadataQueryWithUnalignedDx) {
   const int arch = getDeviceComputeCapability();
   if (!cutedsl_backend_enabled() || (arch != 100 && arch != 103)) {
