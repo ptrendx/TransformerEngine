@@ -451,11 +451,10 @@ LayerNorm/RMSNorm specific
 
    :Type: ``int`` (0 or 1), or unset
    :Default: unset
-   :Description: Use of cuDNN for the LayerNorm/RMSNorm forward pass. Unset: the backend of each
-                 call (cuDNN, the CuTeDSL kernels if :envvar:`NVTE_ENABLE_CUTEDSL_BACKEND` is
-                 ``1``, or the Transformer Engine CUDA kernels) is chosen automatically.
-                 Set to ``1`` to prefer cuDNN when supported. Set to ``0`` to disable cuDNN
-                 except as a fallback for MXFP8 output.
+   :Description: When unset, LayerNorm forward uses CuTeDSL or native CUDA to avoid loss of
+                 variance on nearly constant inputs. RMSNorm forward selects its backend
+                 automatically. Set to ``1`` to prefer cuDNN for either operation when supported.
+                 Set to ``0`` to disable cuDNN except as a fallback for RMSNorm MXFP8 output.
 
 .. envvar:: NVTE_NORM_BWD_USE_CUDNN
 

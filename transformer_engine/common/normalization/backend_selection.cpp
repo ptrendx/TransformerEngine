@@ -432,12 +432,14 @@ std::vector<NormRoute> norm_fwd_routes(NVTE_Norm_Type norm, const Tensor &x, con
   };
 
   using R = NormRoute;
-  if (mode == CudnnNormMode::kDisabled) {
-    return filter({R::kCuTeDSL, R::kTeMXFP8, R::kTe, R::kCudnn, R::kTemporary}, available);
-  }
   std::vector<NormRoute> routes;
   if (mode == CudnnNormMode::kForced) {
     routes = filter({R::kCudnn, R::kTeMXFP8, R::kTemporary, R::kTe, R::kCuTeDSL}, available);
+  } else if (norm == NVTE_Norm_Type::LayerNorm) {
+    // Some cuDNN LayerNorm plans lose the variance of nearly constant rows.
+    routes = filter({R::kCuTeDSL, R::kTe, R::kTemporary}, available);
+  } else if (mode == CudnnNormMode::kDisabled) {
+    return filter({R::kCuTeDSL, R::kTeMXFP8, R::kTe, R::kCudnn, R::kTemporary}, available);
   } else {
     const NormCase c{norm,
                      NVTE_Norm_Stage::Forward,
@@ -449,18 +451,10 @@ std::vector<NormRoute> norm_fwd_routes(NVTE_Norm_Type norm, const Tensor &x, con
                      gamma.data.dtype,
                      reserves_sms(multiprocessorCount),
                      z.data.dtype};
-    // The GB200 cuDNN LayerNorm kernel can lose the variance of nearly constant BF16 rows.
-    // Prefer CuTeDSL for short batches, with the native TE kernel as its fallback.
-    const bool short_bf16_layernorm =
-        norm == NVTE_Norm_Type::LayerNorm && format == NormFwdFormat::kHighPrecision &&
-        rows <= 128 && cols >= 768 && cols <= 9216 && x.data.dtype == DType::kBFloat16 &&
-        gamma.data.dtype == DType::kBFloat16 && z.data.dtype == DType::kBFloat16 &&
-        norm_tuning_arch() == 100;
-    const bool cutedsl_first = !cutedsl || (short_bf16_layernorm && cols % 8 == 0) ||
-                               cutedsl_preferred(c, zero_centered_gamma) ||
+    const bool cutedsl_first = !cutedsl || cutedsl_preferred(c, zero_centered_gamma) ||
                                bf16_fwd_variant(norm, x, gamma, z, multiprocessorCount,
                                                 zero_centered_gamma) != NormFwdVariant::kDefault;
-    if (!short_bf16_layernorm && cudnn_preferred(c)) {
+    if (cudnn_preferred(c)) {
       routes =
           cutedsl_first
               ? filter({R::kCuTeDSL, R::kCudnn, R::kTeMXFP8, R::kTe, R::kTemporary}, available)

@@ -235,7 +235,7 @@ void nvte_rmsnorm_bwd_add(const NVTETensor dz, const NVTETensor x, const NVTETen
 /*! \brief Set the use of cuDNN for the normalization forward, overriding NVTE_NORM_FWD_USE_CUDNN.
  *
  *  Set before concurrent normalization calls.
- *  \param[in] enable Prefer cuDNN when true. When false, cuDNN may still provide MXFP8 output
+ *  \param[in] enable Prefer cuDNN when true. When false, cuDNN may still provide RMSNorm MXFP8 output
  *                    if the native kernels cannot produce it directly.
  */
 void nvte_enable_cudnn_norm_fwd(bool enable);

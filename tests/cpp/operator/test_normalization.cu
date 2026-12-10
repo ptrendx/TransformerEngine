@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <tuple>
 #include <vector>
 
 #include <cuda_bf16.h>
@@ -590,13 +591,16 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, NormFwdUnalignedBetaTestSuite,
 
 class NormSweepTestSuite : public ::testing::TestWithParam<SweepCase> {};
 
-TEST(NormDispatchTest, ShortBf16LayerNormWithReservedSms) {
-  const int arch = getDeviceComputeCapability();
-  if ((arch != 100 && arch != 103) ||
-      transformer_engine::getenv<int>("NVTE_NORM_FWD_USE_CUDNN", -1) != -1) {
-    GTEST_SKIP() << "Requires automatic normalization dispatch on SM100 or SM103";
+class Bf16LayerNormDispatchTest
+    : public ::testing::TestWithParam<std::tuple<size_t, size_t, int>> {};
+
+TEST_P(Bf16LayerNormDispatchTest, NearlyConstantRows) {
+  const auto [rows, cols, margin] = GetParam();
+  if (getDeviceComputeCapability() < 80) GTEST_SKIP() << "BF16 requires SM80 or newer";
+  if (transformer_engine::getenv<int>("NVTE_NORM_FWD_USE_CUDNN", -1) != -1 ||
+      margin >= sm_count()) {
+    GTEST_SKIP() << "Requires automatic dispatch and at least one available SM";
   }
-  constexpr size_t rows = 64, cols = 4096;
   constexpr float epsilon = 1e-5f;
   constexpr auto norm = NormType::LayerNorm;
   constexpr auto dtype = DType::kBFloat16;
@@ -611,15 +615,17 @@ TEST(NormDispatchTest, ShortBf16LayerNormWithReservedSms) {
   for (bool disable_cutedsl : {false, true}) {
     SCOPED_TRACE(disable_cutedsl);
     const DisableCuTeDSL guard(disable_cutedsl);
-    for (int margin : {0, 1, 64}) {
-      if (margin >= sm_count()) continue;
-      SCOPED_TRACE(margin);
-      run_norm_fwd(norm, inputs.input, inputs.gamma, inputs.beta, epsilon, output, stats.mu,
-                   stats.rsigma, sm_count() - margin, false);
-      check_stats<bf16>(norm, inputs.input, stats.mu, stats.rsigma, true, epsilon);
-    }
+    run_norm_fwd(norm, inputs.input, inputs.gamma, inputs.beta, epsilon, output, stats.mu,
+                 stats.rsigma, sm_count() - margin, false);
+    check_stats<bf16>(norm, inputs.input, stats.mu, stats.rsigma, true, epsilon);
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(OperatorTest, Bf16LayerNormDispatchTest,
+                         ::testing::Values(std::make_tuple(64, 4096, 0),
+                                           std::make_tuple(64, 4096, 1),
+                                           std::make_tuple(64, 4096, 64),
+                                           std::make_tuple(16385, 1024, 0)));
 
 TEST(NormDeviceTest, CudnnPlansFollowCurrentDevice) {
   int count = 0;
