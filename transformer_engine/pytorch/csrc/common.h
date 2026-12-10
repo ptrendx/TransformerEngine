@@ -24,7 +24,6 @@
 #include <torch/torch.h>
 #include <transformer_engine/activation.h>
 #include <transformer_engine/cast.h>
-#include <transformer_engine/cast_transpose_noop.h>
 #include <transformer_engine/comm_gemm_overlap.h>
 #include <transformer_engine/fused_attn.h>
 #include <transformer_engine/fused_rope.h>
@@ -141,7 +140,7 @@ class Quantizer {
     TensorWrapper rng_state_nvte;
   };
 
-  /*! @brief Set the options of the quantization in a config for nvte_quantize_v2, which
+  /*! @brief Set the options of the quantization in a config for nvte_quantize, which
    *  quantizes like quantize() does without the steps around it (amax reduction, random
    *  Hadamard transform). The buffers that the config refers to are kept in `buffers`, which
    *  must outlive its use.

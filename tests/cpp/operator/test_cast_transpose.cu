@@ -38,7 +38,7 @@ void performTest(const size_t N, const size_t H) {
   setRandomScale(&output);
   const float ref_scale = isFp8Type(otype) ? output.scale() : 1.0f;
 
-  nvte_quantize(input.data(), output.data(), 0);
+  nvte_quantize(input.data(), output.data(), nullptr, 0);
 
   float ref_amax = -std::numeric_limits<float>::infinity();
   reference_scale_and_cast(input.rowwise_cpu_dptr<InputType>(), ref_output_c.get(),

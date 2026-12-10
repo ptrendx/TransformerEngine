@@ -152,15 +152,15 @@ class _NVTEBasicTensor(ctypes.Structure):
 CORE_LIB.nvte_create_tensor.restype = ctypes.c_void_p
 CORE_LIB.nvte_create_tensor.argtypes = [ctypes.c_int]
 CORE_LIB.nvte_destroy_tensor.argtypes = [ctypes.c_void_p]
-CORE_LIB.nvte_set_tensor_param_v2.argtypes = [
+CORE_LIB.nvte_set_tensor_param.argtypes = [
     ctypes.c_void_p,
     ctypes.c_int,
     ctypes.c_void_p,
     ctypes.c_size_t,
 ]
-CORE_LIB.nvte_get_tensor_param.restype = _NVTEBasicTensor
-CORE_LIB.nvte_get_tensor_param.argtypes = [ctypes.c_void_p, ctypes.c_int]
-CORE_LIB.nvte_quantize_v2.argtypes = [ctypes.c_void_p] * 4
+CORE_LIB.nvte_tensor_size.restype = ctypes.c_size_t
+CORE_LIB.nvte_tensor_size.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+CORE_LIB.nvte_quantize.argtypes = [ctypes.c_void_p] * 4
 _P = ctypes.c_void_p
 CORE_LIB.nvte_rmsnorm_fwd.argtypes = [
     _P,
@@ -200,13 +200,13 @@ def capi_tensor(scaling_mode, params):
         for i, d in enumerate(shape):
             dims.data[i] = d
         data = _NVTEBasicTensor(ctypes.c_void_p(t.data_ptr()), nvte_dtype, dims)
-        CORE_LIB.nvte_set_tensor_param_v2(tensor, param, ctypes.byref(data), ctypes.sizeof(data))
+        CORE_LIB.nvte_set_tensor_param(tensor, param, ctypes.byref(data), ctypes.sizeof(data))
     return tensor
 
 
 def make_capi_unfused_call(norm, quantizer, gamma, beta, sm_margin):
     """The NVFP4 output through the C API in two steps: the normalization into a BF16 tensor with
-    its amax (the CuTeDSL kernel, if the backend is enabled), then nvte_quantize_v2.
+    its amax (the CuTeDSL kernel, if the backend is enabled), then nvte_quantize.
 
     The C functions are called through ctypes, which cannot catch the C++ exception of an error:
     an error terminates the process. The errors that a valid call can raise are raised here first.
@@ -271,14 +271,14 @@ def make_capi_unfused_call(norm, quantizer, gamma, beta, sm_margin):
         if state["workspace"] is None:
             query = CORE_LIB.nvte_create_tensor(0)
             run_norm(inp, hp, query)
-            size = CORE_LIB.nvte_get_tensor_param(query, 0).shape.data[0]
+            size = CORE_LIB.nvte_tensor_size(query, 0)
             CORE_LIB.nvte_destroy_tensor(query)
             state["workspace"] = torch.empty(max(size, 1), dtype=torch.uint8, device="cuda")
         ws = capi_tensor(0, [(0, state["workspace"], NVTE_BYTE, [state["workspace"].numel()])])
         state["out"]._amax_rowwise.zero_()
         run_norm(inp, hp, ws)
         stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        CORE_LIB.nvte_quantize_v2(hp, q, None, stream)
+        CORE_LIB.nvte_quantize(hp, q, None, stream)
         for t in (hp, q, ws):
             CORE_LIB.nvte_destroy_tensor(t)
         return state["out"], state["mu"], state["rsigma"]

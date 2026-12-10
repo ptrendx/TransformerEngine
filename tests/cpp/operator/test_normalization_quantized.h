@@ -132,7 +132,7 @@ inline void quantize_reference(Tensor &hp, Tensor &out, const Format format,
   if (format == Format::kNVFP4 && !row_scaled_nvfp4) {
     set_nvfp4_amax(out, amax_of(hp));
   }
-  nvte_quantize_v2(hp.data(), out.data(), config, 0);
+  nvte_quantize(hp.data(), out.data(), config, 0);
 }
 
 }  // namespace

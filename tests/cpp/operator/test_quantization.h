@@ -25,7 +25,7 @@ inline void quantize_fp8_current_scaling(const Tensor &input, Tensor &output,
   }
   // Prevent the cast's atomic amax update. Tensor still owns the computed amax buffer.
   output.set_tensor_amax_nullptr();
-  nvte_quantize_v2(input.data(), output.data(), config, 0);
+  nvte_quantize(input.data(), output.data(), config, 0);
 }
 
 }  // namespace test

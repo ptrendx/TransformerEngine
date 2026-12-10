@@ -178,6 +178,7 @@ PYBIND11_MODULE(transformer_engine_jax, m) {
   pybind11::register_local_exception<normalization::NoNormBackwardBackend>(
       m, "_NoNormBackwardBackend", PyExc_RuntimeError);
   m.def("get_topk_workspace_sizes", &GetTopkWorkspaceSizes);
+  m.def("get_fused_moe_aux_loss_workspace_sizes", &GetFusedMoEAuxLossWorkspaceSizes);
   m.def("is_non_nt_fp8_gemm_supported", &nvte_is_non_tn_fp8_gemm_supported);
   m.def("nvte_built_with_cublasmp", &::nvte_built_with_cublasmp);
   m.def("initialize_cgemm_communicator", &InitializeCgemmCommunicator);

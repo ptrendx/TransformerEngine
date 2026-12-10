@@ -356,7 +356,7 @@ std::pair<TensorWrapper, py::object> Float8Quantizer::create_tensor(
     std::optional<at::Device> device_opt, bool pin_memory) const {
   const auto device = resolve_device(device_opt, data);
   using namespace pybind11::literals;
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   // Initialize data tensor
   const bool with_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   if (with_data && !data) {
@@ -539,7 +539,7 @@ std::pair<GroupedTensorWrapper, py::object> Float8Quantizer::create_grouped_tens
 std::pair<TensorWrapper, py::object> Float8Quantizer::convert_and_update_tensor(
     py::object tensor) const {
   NVTE_CHECK(detail::IsFloat8Tensor(tensor.ptr()), "Float8Quantizer must output to Float8Tensor.");
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   // Expected buffers
   const bool need_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   const bool need_transpose = columnwise_usage && !is_non_tn_fp8_gemm_supported;
@@ -637,9 +637,8 @@ void Float8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 Float8CurrentScalingQuantizer::Float8CurrentScalingQuantizer(const py::handle& quantizer)
@@ -673,7 +672,7 @@ std::pair<TensorWrapper, py::object> Float8CurrentScalingQuantizer::create_tenso
 
   // Initialize data tensor
   at::Tensor data_tensor;
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   const bool with_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   if (with_data) {
     const std::vector<int64_t> shape_int64(shape.begin(), shape.end());
@@ -887,7 +886,7 @@ std::pair<TensorWrapper, py::object> Float8CurrentScalingQuantizer::convert_and_
     py::object tensor) const {
   NVTE_CHECK(detail::IsFloat8Tensor(tensor.ptr()),
              "Float8CurrentScalingQuantizer must output to Float8Tensor.");
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   // Expected buffers
   const bool need_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   const bool need_transpose = columnwise_usage && !is_non_tn_fp8_gemm_supported;
@@ -1023,7 +1022,7 @@ void Float8CurrentScalingQuantizer::quantize_impl(const TensorWrapper& input, Te
 
   // Cast to FP8
   out.set_amax(nullptr, DType::kFloat32, out.defaultShape);  // Avoid atomic amax updates
-  NVTE_SCOPED_GIL_RELEASE({ nvte_quantize_v2(input.data(), out.data(), quant_config, stream); });
+  NVTE_SCOPED_GIL_RELEASE({ nvte_quantize(input.data(), out.data(), quant_config, stream); });
 
   // Clear scale pointer defensively: amax_buf/scale_buf are caller-owned locals
   // that may be released right after this call, leaving a dangling raw pointer in `out`.
@@ -1437,9 +1436,8 @@ void Float8BlockQuantizer::quantize(const TensorWrapper& input, TensorWrapper& o
   }
   quant_config.set_force_pow_2_scales(force_pow_2_scales);
   quant_config.set_amax_epsilon(amax_epsilon);
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 void Float8BlockQuantizer::get_quantization_config(QuantizationConfigWrapper& config,
@@ -1852,9 +1850,8 @@ void MXFP8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (this->with_2d_quantization) {
     quant_config.set_mxfp8_2d_quantization(true);
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 void MXFP8Quantizer::get_quantization_config(QuantizationConfigWrapper& config,
@@ -2536,7 +2533,7 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     out_identity.set_row_scaled_nvfp4(out.get_row_scaled_nvfp4());
 
     NVTE_SCOPED_GIL_RELEASE(
-        { nvte_quantize_v2(input.data(), out_identity.data(), quant_config, stream); });
+        { nvte_quantize(input.data(), out_identity.data(), quant_config, stream); });
   }
 
   if (columnwise_usage) {
@@ -2577,8 +2574,7 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     // Quantize kernel will treat everything as rowwise input/output, which is
     // intended.
     NVTE_SCOPED_GIL_RELEASE({
-      nvte_quantize_v2(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise,
-                       stream);
+      nvte_quantize(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise, stream);
     });
   }
 }
@@ -2586,7 +2582,7 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
 void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& out,
                                    const std::optional<TensorWrapper>& noop_flag,
                                    bool compute_amax) {
-  // RHT creates NVFP4 tensor maps outside nvte_quantize_v2 and needs the same device check.
+  // RHT creates NVFP4 tensor maps outside nvte_quantize and needs the same device check.
   const int sm_arch = transformer_engine::cuda::sm_arch();
   NVTE_CHECK(sm_arch >= 100, "NVFP4 quantization is not supported on compute capability ",
              sm_arch / 10, ".", sm_arch % 10, sm_arch == 90 ? " (Hopper)" : "",
@@ -2834,7 +2830,7 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
     }
   } else {
     NVTE_SCOPED_GIL_RELEASE(
-        { nvte_quantize_v2(input.data(), kernel_out.data(), quant_config, stream); });
+        { nvte_quantize(input.data(), kernel_out.data(), quant_config, stream); });
   }
   for (auto& scale_view : scale_inputs) {
     NVTE_SCOPED_GIL_RELEASE(
@@ -3086,9 +3082,8 @@ void MXFP4Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 std::vector<size_t> MXFP4Quantizer::get_scale_shape(const std::vector<size_t>& shape,

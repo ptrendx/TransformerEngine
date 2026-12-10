@@ -730,7 +730,7 @@ TEST(NormAmaxTest, HighPrecisionAccumulation) {
       Tensor out("out", std::vector<size_t>{rows, cols}, DType::kBFloat16);
       Tensor amax("amax", std::vector<size_t>{1}, DType::kFloat32);
       const NVTEBasicTensor param = {amax.rowwise_dptr(), kNVTEFloat32, amax.shape()};
-      nvte_set_tensor_param_v2(out.data(), kNVTEAmax, &param, sizeof(param));
+      nvte_set_tensor_param(out.data(), kNVTEAmax, &param, sizeof(param));
 
       for (const float previous : {0.f, kLargeAmax}) {
         *amax.rowwise_cpu_dptr<float>() = previous;

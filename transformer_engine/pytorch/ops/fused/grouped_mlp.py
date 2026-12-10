@@ -29,13 +29,13 @@ from ...distributed_weight import (
     finalize_weight_grads,
     weight_grad_dtype,
 )
-from ...module.base import _2X_ACC_WGRAD
 from ...quantization import Recipe, get_fp8_torch_dtype
 from ...tensor import NVFP4Quantizer, NVFP4Tensor, NVFP4TensorStorage, Quantizer
 from ...tensor.grouped_tensor import GroupedTensor
 from ...tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
 from ...tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ...triton.grouped_dbias_dscales import compute_grouped_dbias, compute_grouped_dbias_dscales
+from ...triton.nvfp4_dglu_amax import nvfp4_amax_from_dglu_amax
 from ...triton.nvfp4_global_scale import nvfp4_global_scale_pair
 from ...utils import (
     ceil_div,
@@ -539,6 +539,28 @@ def _pack_grouped_linear_bias_for_cudnn(linear_op: GroupedLinear) -> Optional[to
 
 
 @functools.lru_cache(maxsize=1)
+def _use_fc1_dy_amax_from_dglu() -> bool:
+    """Whether FC1 grad output NVFP4 amaxes come from the FC2 dGLU epilogue amax."""
+    return os.environ.get("NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU", "0") == "1"
+
+
+def _can_quantize_with_dglu_amax(
+    dglu_amax: Optional[torch.Tensor], quantizer: Quantizer, num_groups: int
+) -> bool:
+    """Whether the dGLU epilogue amax can provide the NVFP4 amaxes of its output."""
+    # The amax is laid out as (num_groups, 2, ...): one per group and GLU half. Any other
+    # layout with the same element count would mix amaxes across groups.
+    return (
+        dglu_amax is not None
+        and dglu_amax.dtype == torch.float32
+        and dglu_amax.shape[:2] == (num_groups, 2)
+        and dglu_amax.numel() == 2 * num_groups
+        and isinstance(quantizer, NVFP4Quantizer)
+        and not quantizer.row_scaled_nvfp4
+    )
+
+
+@functools.lru_cache(maxsize=1)
 def _use_tmem_post_rht_amax() -> bool:
     """Whether the FC1 GLU+RHT+amax kernel should use TMEM post-RHT amax."""
     return os.environ.get("NVTE_CUTEDSL_FUSED_GROUPED_MLP_FC1_GLU_RHT_AMAX_TMEM", "0") == "1"
@@ -613,7 +635,6 @@ def _single_group_wgrad_gemm(
         out=out,
         layout="NT",
         accumulate=accumulate,
-        use_split_accumulator=_2X_ACC_WGRAD,
     )
 
 
@@ -646,7 +667,6 @@ def _single_group_fc2_gemm(
         out_dtype=dtype,
         out=out,
         layout="TN",
-        use_split_accumulator=False,
     )
 
     if bias is not None:
@@ -967,7 +987,6 @@ def _compute_grad_params(
                 general_grouped_gemm_for_grouped_tensor,
                 layout="NT",
                 accumulate=accumulate_into_main_grad,
-                use_split_accumulator=_2X_ACC_WGRAD,
             )
 
         if delay_wgrad:
@@ -2970,14 +2989,35 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 columnwise=fc1_ctx.weight_requires_grad,
             )
             fc1_grad_output_quantizer.optimize_for_gemm = True
-            grouped_fc1_dy = _group_quantize_for_grouped_mlp(
-                fc1_dy_bf16,
-                fc1_grad_output_quantizer,
-                num_groups,
-                split_sizes,
-                tensor_offsets=fc1_dy_tensor_offsets,
-                use_dense_single_group=use_dense_single_group,
-            )
+            dglu_amax = fc2_dgrad_kernel_out.get("amax_tensor")
+            if _use_fc1_dy_amax_from_dglu() and _can_quantize_with_dglu_amax(
+                dglu_amax, fc1_grad_output_quantizer, num_groups
+            ):
+                # The dGLU epilogue already reduced |dy| per expert. Reuse it as the exact
+                # rowwise amax and bound the post-RHT columnwise amax by it, skipping the
+                # separate grouped amax pass over dy.
+                fc1_dy_rowwise_amax, fc1_dy_columnwise_amax = nvfp4_amax_from_dglu_amax(
+                    dglu_amax, num_groups, fc1_grad_output_quantizer.with_rht
+                )
+                grouped_fc1_dy = _group_quantize_with_amax_for_grouped_mlp(
+                    fc1_dy_bf16,
+                    fc1_grad_output_quantizer,
+                    num_groups,
+                    split_sizes,
+                    fc1_dy_rowwise_amax,
+                    fc1_dy_columnwise_amax,
+                    tensor_offsets=fc1_dy_tensor_offsets,
+                    use_dense_single_group=use_dense_single_group,
+                )
+            else:
+                grouped_fc1_dy = _group_quantize_for_grouped_mlp(
+                    fc1_dy_bf16,
+                    fc1_grad_output_quantizer,
+                    num_groups,
+                    split_sizes,
+                    tensor_offsets=fc1_dy_tensor_offsets,
+                    use_dense_single_group=use_dense_single_group,
+                )
         else:
             grouped_fc1_dy = GroupedTensor(
                 shape=(out_shape[0], fc1_weight_shape[0]),

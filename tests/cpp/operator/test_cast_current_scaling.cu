@@ -61,7 +61,7 @@ void performTest(const std::vector<size_t>& shape) {
   if (is_out_fp8) {
     quantize_fp8_current_scaling(input, output_c);
   } else {
-    nvte_quantize(input.data(), output_c.data(), 0);
+    nvte_quantize(input.data(), output_c.data(), nullptr, 0);
   }
 
   const auto *data = input.rowwise_cpu_dptr<InputType>();

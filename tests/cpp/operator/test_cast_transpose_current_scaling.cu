@@ -59,7 +59,7 @@ void performTest(const size_t N, const size_t H) {
   if (is_out_fp8) {
     quantize_fp8_current_scaling(input, output);
   } else {
-    nvte_quantize(input.data(), output.data(), 0);
+    nvte_quantize(input.data(), output.data(), nullptr, 0);
   }
 
   const auto *data = input.rowwise_cpu_dptr<InputType>();

@@ -47,7 +47,7 @@ inline bool cutedsl_backend_enabled() {
   return tvm_ffi_bridge::TVMFFICentral::getInstance().get_cutedsl_backend_enabled();
 }
 
-// Route options that require standalone quantization or its argument checks to nvte_quantize_v2.
+// Route options that require standalone quantization or its argument checks to nvte_quantize.
 // Only options used by the requested format affect dispatch.
 inline bool norm_fwd_config_forces_temporary(const Tensor &z, const NVTEQuantizationConfig config) {
   if (config == nullptr) {
@@ -188,10 +188,10 @@ void norm_fwd_then_quantize(const NVTE_Norm_Type norm, const Tensor &x, Tensor *
     QuantizationConfigWrapper default_config;
     const NVTEQuantizationConfig fp8_config = config != nullptr ? config : default_config;
     nvte_compute_scale_from_amax(fp8_out.data(), fp8_config, stream);
-    nvte_quantize_v2(temporary.data(), fp8_out.data(), fp8_config, stream);
+    nvte_quantize(temporary.data(), fp8_out.data(), fp8_config, stream);
     return;
   }
-  nvte_quantize_v2(temporary.data(), static_cast<NVTETensor>(*z), config, stream);
+  nvte_quantize(temporary.data(), static_cast<NVTETensor>(*z), config, stream);
 }
 
 // Supply workspace-backed statistics to a candidate that writes them during inference.
