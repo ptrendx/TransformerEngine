@@ -10,7 +10,7 @@ from typing import Optional
 
 import cutlass
 from cutlass import cute
-from cutlass import Float32, Int32
+from cutlass import Float32, Int32, Int64
 
 from transformer_engine.common.CuTeDSL.utils import (
     fabs_f32,
@@ -93,11 +93,12 @@ class NormFwdRegisterKernel:
         row0, lrow0, col0, warp, tr, tcl, rank = self._coords(blk)
         nvalid = self._num_valid(warp, rank)
         tX = self._rows_tile(mX, blk)
-        xs = self._load_x(tX, row0, lrow0, col0, nvalid, M)
+        mask_input = masked or not self.SWIZZLED_ROW_TILE
+        xs = self._load_x(tX, row0, lrow0, col0, nvalid, M, mask_input)
         self._prefetch_params(mGamma, mBeta, col0, nvalid)
         is_mxfp8 = self.cfg.FMT == "mxfp8"
         mus, rs = self._stats(
-            xs, tX, nvalid, col0, smem, row0, lrow0, warp, tr, tcl, M, epsilon, is_mxfp8
+            xs, tX, nvalid, col0, smem, row0, lrow0, warp, tr, tcl, M, epsilon, is_mxfp8, mask_input
         )
         self._store_stats(mMu, mus, mRsigma, rs, row0, warp, tcl, rank, M)
         args = (xs, mus, rs, mGamma, mBeta, row0, lrow0, col0, nvalid, M, blk)
@@ -192,6 +193,19 @@ class NormFwdRegisterKernel:
         """MXFP8 quantization of the thread's register-resident vectors."""
         tZRow = self._rows_tile(mZRow, blk, 4) if cutlass.const_expr(self.cfg.ROWWISE) else None
         tZCol = self._rows_tile(mZCol, blk, 4) if cutlass.const_expr(self.cfg.COLWISE) else None
+        if cutlass.const_expr(self.SWIZZLED_ROW_TILE):
+            # Within a 32-row group the swizzle is affine. Each column iteration
+            # advances by whole 128-column tiles, so every store uses a constant offset.
+            tidx, _, _ = cute.arch.thread_idx()
+            lane = tidx // self.TR
+            origin = ((row0 & 31, (row0 >> 5) & 3, Int64(row0 >> 7)), ((lane >> 2) & 3, lane >> 4))
+            base = cute.domain_offset(origin, mSRow).iterator
+            layout = cute.make_layout(
+                (self.RPT, self.CPT), stride=(self.TR * 16, self.COLS_PER_ITER // 128 * 512)
+            )
+            tSRow = cute.make_tensor(base, layout)
+        else:
+            tSRow = mSRow
         for j in cutlass.range_constexpr(self.CPT):
             # The lanes of a warp exchange block amaxes: skip only idle iterations, which are
             # the same for the whole warp.
@@ -205,7 +219,7 @@ class NormFwdRegisterKernel:
                     mGamma,
                     mBeta,
                     tZRow,
-                    mSRow,
+                    tSRow,
                     tZCol,
                     mSCol,
                     row0,

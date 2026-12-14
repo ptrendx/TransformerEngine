@@ -154,22 +154,41 @@ class NormFwdBlocks:
         return cute.make_tensor(ptr + offset, cute.make_layout((self.ROWS, cols), stride=(cols, 1)))
 
     @cute.jit
-    def _load_x(self, tX: cute.Tensor, row0: Int32, lrow0: Int32, col0: Int32, nvalid, M: Int32):
+    def _load_x(
+        self,
+        tX: cute.Tensor,
+        row0: Int32,
+        lrow0: Int32,
+        col0: Int32,
+        nvalid,
+        M: Int32,
+        masked: cutlass.Constexpr[bool] = True,
+    ):
         """Load the thread's vectors of x, kept packed: xs[r][j] is a (1, 8) register fragment.
         Rows past M and vectors past the row read as zero."""
         return [
-            self._load_row(tX, row0 + r * self.TR, lrow0 + r * self.TR, col0, nvalid, M)
+            self._load_row(tX, row0 + r * self.TR, lrow0 + r * self.TR, col0, nvalid, M, masked)
             for r in range(self.RPT)
         ]
 
     @cute.jit
-    def _load_row(self, tX: cute.Tensor, row, lrow, col0: Int32, nvalid, M: Int32):
+    def _load_row(
+        self,
+        tX: cute.Tensor,
+        row,
+        lrow,
+        col0: Int32,
+        nvalid,
+        M: Int32,
+        masked: cutlass.Constexpr[bool],
+    ):
         """The thread's CPT vectors of one row (see _load_x)."""
         xr = []
         for j in cutlass.range_constexpr(self.CPT):
             frag = cute.make_rmem_tensor(cute.make_layout((1, VEC)), dtype=self.cfg.ITYPE)
-            frag.fill(0)
-            if row < M:
+            if cutlass.const_expr(masked or self.PARTIAL):
+                frag.fill(0)
+            if self._row_ok(row, M, masked):
                 # The column is computed within the branch to keep it out of the live registers.
                 col = col0 + j * self.COLS_PER_ITER
                 if self._valid(j, nvalid, col):
@@ -515,7 +534,21 @@ class NormFwdBlocks:
 
     @cute.jit
     def _stats(
-        self, xs, tX, nvalid, col0, smem, row0, lrow0, warp, tr, tcl, M, epsilon: Float32, ieee
+        self,
+        xs,
+        tX,
+        nvalid,
+        col0,
+        smem,
+        row0,
+        lrow0,
+        warp,
+        tr,
+        tcl,
+        M,
+        epsilon: Float32,
+        ieee,
+        masked: cutlass.Constexpr[bool] = True,
     ):
         """(mu, rsigma) of each of the thread's rows from its registers; mu is [None] * RPT for
         RMSNorm. ieee selects the IEEE rsigma of RMSNorm."""
@@ -548,7 +581,9 @@ class NormFwdBlocks:
             scaled = plain * Float32(self.SSQ_SCALE)
             if flag_if_inf(plain) != Int32(0):
                 # Overflow of the scaled sum is rare: reload the row's vectors instead of keeping them.
-                frags = self._load_row(tX, row0 + r * self.TR, lrow0 + r * self.TR, col0, nvalid, M)
+                frags = self._load_row(
+                    tX, row0 + r * self.TR, lrow0 + r * self.TR, col0, nvalid, M, masked
+                )
                 scaled = self._sum_of_squares(frags, self.SSQ_SCALE)
             thread_sums.append(scaled)
         sums = self._reduce_row_sums([thread_sums], smem, warp, tr, tcl)[0]
@@ -778,7 +813,10 @@ class NormFwdBlocks:
                     if in_row:
                         self._store_u32s(tZRow, words, lrow, col // 4)
                 if (col // VEC) % 4 == 0:
-                    self._store_scale(mSRow, row, col // MXFP8_BLOCK, e8m0, row_ok, col, in_row)
+                    if cutlass.const_expr(self.SWIZZLED_ROW_TILE):
+                        self._store_scale(mSRow, r, j, e8m0, row_ok, col, in_row)
+                    else:
+                        self._store_scale(mSRow, row, col // MXFP8_BLOCK, e8m0, row_ok, col, in_row)
         if cutlass.const_expr(self.cfg.COLWISE):
             # Column amax over the 32 rows: RPT registers, then the TR row lanes.
             e8m0s = []

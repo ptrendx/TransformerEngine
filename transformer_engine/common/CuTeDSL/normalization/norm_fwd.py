@@ -274,6 +274,15 @@ class NormFwdKernel(
         # 128 columns) is written as zero, like TE's quantization does: the grid covers the
         # padding rows, and the padding columns are within the iterations of a row.
         self.ZERO_PADDING = cfg.FMT == "mxfp8" and cfg.SWIZZLED
+        self.SWIZZLED_ROW_TILE = (
+            self.ZERO_PADDING
+            and not (self.LN or self.STREAM or cfg.ROW_LOOP or cfg.ZERO_CENTERED_GAMMA)
+            and cfg.ITYPE is cfg.WTYPE is cutlass.BFloat16
+            and cfg.OTYPE is cutlass.Float8E4M3FN
+            and tuning_arch in (100, 107)
+            and 2048 <= cfg.N <= 8192
+            and k == 1
+        )
         if self.ZERO_PADDING and self.ITERS * self.ITER_COLS < self.N_PADDED:
             raise ValueError(f"layout {layout} does not cover the padded scaling factors")
         # Unroll factors of the two passes of the streaming kernel.
@@ -356,6 +365,10 @@ class NormFwdKernel(
                 else (8192 if sm_arch == 107 and cfg.N >= 1280 else 4096)
             )
             self.SMALL_N = NormFwdKernel(cfg, sm_arch, layout=small_layout, row_warps=row_warps)
+        elif default_layout and self.SWIZZLED_ROW_TILE and self.ROWS == 1:
+            # A pair amortizes the weight loads and scale addressing once the grid is large.
+            self.SMALL_N_MIN_ROWS = 8192
+            self.SMALL_N = NormFwdKernel(cfg, sm_arch, NormFwdLayout(tr, 2, w, k))
         self.TUNE_PERSISTENT_GRID = self.tunes_persistent_grid(tuning_arch)
 
     def _init_tile(self, tile: NormFwdTile):
@@ -529,7 +542,7 @@ class NormFwdKernel(
 
     @cute.jit
     def _launch_many_rows(self, tensors, stream, M, num_blocks, sm_count):
-        """Use the narrow-row layout once there are enough rows to amortize its larger tiles."""
+        """Use the larger row tile once there are enough rows to fill the grid."""
         if cutlass.const_expr(self.SMALL_N is not None):
             min_rows = Int32(self.SMALL_N_MIN_ROWS)
             if cutlass.const_expr(not self.TWO_PASS):

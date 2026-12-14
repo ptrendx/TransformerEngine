@@ -660,6 +660,9 @@ std::vector<QuantCase> make_mx_cases() {
     add(norm, DType::kFloat32, e4m3, 129, 4096, true, false);
     add(norm, bf16, e4m3, 257, 3104, true, true);
   }
+  // Swizzled row scales with two row lanes and with a pair of rows per thread.
+  add(NormType::RMSNorm, bf16, e4m3, 257, 7200, false, false);
+  add(NormType::RMSNorm, bf16, e4m3, 8193, 5120, false, false);
   return cases;
 }
 
