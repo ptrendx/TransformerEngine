@@ -129,12 +129,11 @@ def exp2f_rcp(scale_e8m0) -> Float32:
     """2^(127 - biased_exp) with special-case handling, for an e8m0 scale."""
     biased_exp = Int32(scale_e8m0.bitcast(cutlass.Uint8))
     new_exp = (Int32(254) - biased_exp) << Int32(FP32_MANTISSA_BITS)
-    result = new_exp.bitcast(Float32)
-    # At exponent 254 the reciprocal is subnormal (2^-127).
-    for cmp_val, repl_bits in [(255, 0x7FFFFFFF), (254, 0x00400000)]:
-        if biased_exp == Int32(cmp_val):
-            result = Int32(repl_bits).bitcast(Float32)
-    return result
+    # At exponent 254 the shift yields zero, but the reciprocal is subnormal (2^-127).
+    bits = cutlass.max(new_exp, Int32(0x00400000))
+    if biased_exp == Int32(255):
+        bits = Int32(0x7FFFFFFF)
+    return bits.bitcast(Float32)
 
 
 @cute.jit
