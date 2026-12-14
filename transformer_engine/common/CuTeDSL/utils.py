@@ -130,9 +130,8 @@ def exp2f_rcp(scale_e8m0) -> Float32:
     biased_exp = Int32(scale_e8m0.bitcast(cutlass.Uint8))
     new_exp = (Int32(254) - biased_exp) << Int32(FP32_MANTISSA_BITS)
     result = new_exp.bitcast(Float32)
-    # CuTeDSL unrolls this fixed loop and emits predicate instructions for the
-    # scalar conditionals, so this control flow does not hurt performance.
-    for cmp_val, repl_bits in [(255, 0x7FFFFFFF), (254, 0x00400000), (0, 0x7F000000)]:
+    # At exponent 254 the reciprocal is subnormal (2^-127).
+    for cmp_val, repl_bits in [(255, 0x7FFFFFFF), (254, 0x00400000)]:
         if biased_exp == Int32(cmp_val):
             result = Int32(repl_bits).bitcast(Float32)
     return result
