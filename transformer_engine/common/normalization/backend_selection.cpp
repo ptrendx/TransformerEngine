@@ -431,15 +431,18 @@ bool decide(const std::vector<Rule> &rules, const NormCase &c, int arch) {
   return true;
 }
 
-bool prefer_bf16_with_margin(const NormCase &c, int arch) {
-  if (!c.reserved_sms || arch != 100 || c.itype != DType::kBFloat16 ||
-      c.wtype != DType::kBFloat16 || c.otype != DType::kBFloat16) {
+bool prefer_blackwell_bf16(const NormCase &c, int arch) {
+  if (arch != 100 || c.itype != DType::kBFloat16 || c.wtype != DType::kBFloat16 ||
+      c.otype != DType::kBFloat16) {
     return false;
   }
   if (c.stage == kBwd) {
-    return c.rows >= 512 && c.cols >= (c.rows >= 2048 ? 256 : 512) && c.cols <= 32768;
+    if (!c.reserved_sms) return c.rows >= 512 && c.cols >= 28672;
+    return c.cols >= 20480 || (c.rows >= 512 && c.cols >= (c.rows >= 2048 ? 256 : 512));
   }
-  if (c.stage != kFwd || c.format != NormFwdFormat::kHighPrecision) return false;
+  if (!c.reserved_sms || c.stage != kFwd || c.format != NormFwdFormat::kHighPrecision) {
+    return false;
+  }
 
   // cuDNN can select a slower forward kernel for partial row groups.
   const size_t row_alignment = c.cols <= 1024 ? 4 : 2;
@@ -476,7 +479,7 @@ bool cutedsl_preferred(const NormCase &c) {
   }
   const Table *t = table_of(arch);
   return t == nullptr || decide(t->cutedsl, c, arch) ||
-         (!c.zero_centered_gamma && prefer_bf16_with_margin(c, arch));
+         (!c.zero_centered_gamma && prefer_blackwell_bf16(c, arch));
 }
 
 bool cudnn_preferred(const NormCase &c) {
@@ -683,11 +686,14 @@ NormBwdVariant norm_bwd_variant(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, cons
   if (norm != NVTE_Norm_Type::LayerNorm || stage != NVTE_Norm_Stage::Backward || !aligned ||
       x.data.dtype != DType::kBFloat16 || gamma.data.dtype != DType::kBFloat16 ||
       dz.data.dtype != DType::kBFloat16 || cols % 8 != 0 || cols < min_cols || cols > max_cols ||
-      rows == 0 || reserves_sms(multiprocessorCount)) {
+      rows == 0) {
     return V::kDefault;
   }
 
   const int arch = norm_tuning_arch();
+  if (reserves_sms(multiprocessorCount)) {
+    return arch == 100 && !zero_centered_gamma ? V::kResident : V::kDefault;
+  }
   if (arch == 107) {
     return !zero_centered_gamma && rows > 64 && rows <= 256 && cols <= 65536 ? V::kTwoGrid
                                                                              : V::kDefault;

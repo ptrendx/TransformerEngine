@@ -735,25 +735,40 @@ def test_graph_capture_of_first_call(norm, add):
             assert torch.equal(replayed, eager)
 
 
-@pytest.mark.parametrize("cols, cluster, required", [(49152, 2, 197016), (65536, 4, 131480)])
-def test_wide_rmsnorm_backward_layout(monkeypatch, cols, cluster, required):
+@pytest.mark.parametrize(
+    "sm_arch, cols, cluster, required",
+    [
+        (108, 49152, 2, 197016),
+        (108, 65536, 4, 131480),
+        (100, 44032, 2, 197016),
+        (103, 51200, 2, 229784),
+        (100, 62464, 4, 131480),
+        (103, 66560, 4, 164248),
+    ],
+)
+def test_wide_rmsnorm_backward_layout(monkeypatch, sm_arch, cols, cluster, required):
     """A wide RMSNorm tile must fit the current device, including reduction scratch."""
     bwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_bwd")
     cfg = bwd.NormBwdConfig("rmsnorm", "BFloat16", "BFloat16", False, False, cols)
     monkeypatch.setattr(bwd, "_device_cluster_limit", lambda: 8)
     for limit in (required, required + 1):
-        kernel = bwd.NormBwdKernel(cfg, smem_limit=limit, sm_arch=108)
+        kernel = bwd.NormBwdKernel(cfg, smem_limit=limit, sm_arch=sm_arch)
         assert (kernel.WN, kernel.K, kernel.STAGES) == (16, cluster, 2)
         assert kernel.SMEM_BYTES == required
-    for arch, limit in ((108, required - 1), (120, 99 * 1024)):
+    for arch, limit in ((sm_arch, required - 1), (120, 99 * 1024)):
         kernel = bwd.NormBwdKernel(cfg, smem_limit=limit, sm_arch=arch)
         assert kernel.SMEM_BYTES <= limit
         assert (kernel.WN, kernel.K, kernel.STAGES) != (16, cluster, 2)
 
     unaligned = bwd.NormBwdConfig("rmsnorm", "BFloat16", "BFloat16", False, False, cols, align=4)
-    assert not bwd.NormBwdKernel(unaligned, sm_arch=108).PIPELINE
+    assert not bwd.NormBwdKernel(unaligned, sm_arch=sm_arch).PIPELINE
     monkeypatch.setattr(bwd, "_device_cluster_limit", lambda: cluster - 1)
-    assert bwd.NormBwdKernel(cfg, sm_arch=108).K < cluster
+    if cols == 51200:
+        # A single CTA cannot cover this width in the direct layout.
+        with pytest.raises(ValueError, match="too large"):
+            bwd.NormBwdKernel(cfg, sm_arch=sm_arch)
+    else:
+        assert bwd.NormBwdKernel(cfg, sm_arch=sm_arch).K < cluster
 
 
 def test_rmsnorm_backward_without_clusters(monkeypatch):
@@ -769,17 +784,27 @@ def test_rmsnorm_backward_without_clusters(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "rows, cols, grid_x, grid_y",
-    [(7, 131080, 24, 8), (8, 131080, 8, 17), (257, 90112, None, 6)],
-    ids=["split", "two_grid", "resident"],
+    "rows, cols, margin, grid_x, grid_y",
+    [
+        (7, 131080, 0, 24, 8),
+        (8, 131080, 0, 8, 17),
+        (257, 90112, 0, None, 6),
+        (512, 49152, 1, None, 3),
+        (512, 49152, 64, None, 3),
+    ],
+    ids=["split", "two_grid", "resident", "resident_cap", "sm_budget"],
 )
-def test_wide_bf16_layernorm_backward(rows, cols, grid_x, grid_y, monkeypatch):
+def test_wide_bf16_layernorm_backward(rows, cols, margin, grid_x, grid_y, monkeypatch):
     """The default wide LayerNorm route uses the intended grid and computes all gradients."""
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     if (props.major, props.minor) not in ((10, 0), (10, 3)) or not cutedsl_enabled:
         pytest.skip("Wide CuTeDSL backward requires SM100 or SM103")
     if grid_x is None:
-        grid_x = max(1, 23 * props.multi_processor_count // 152)
+        sms = props.multi_processor_count
+        if margin >= sms:
+            pytest.skip("SM margin must leave at least one SM")
+        resident = {3: 46, 6: 23}[grid_y] * sms // 152
+        grid_x = max(1, min(resident, (sms - margin) // grid_y))
     if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
         pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
     from cuda.bindings import driver  # pylint: disable=import-outside-toplevel
@@ -796,7 +821,7 @@ def test_wide_bf16_layernorm_backward(rows, cols, grid_x, grid_y, monkeypatch):
     expected = (expected_dx * rsigma[:, None], (dz64 * y).sum(dim=0), dz64.sum(dim=0))
 
     def backward():
-        return tex.layernorm_bwd(dz, x, mu, rsigma, gamma, 0, False)
+        return tex.layernorm_bwd(dz, x, mu, rsigma, gamma, margin, False)
 
     try:
         with monkeypatch.context() as environment:

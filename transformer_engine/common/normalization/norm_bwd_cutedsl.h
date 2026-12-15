@@ -63,19 +63,19 @@ struct NormBwdKernel {
   size_t num_partials(size_t rows, int multiprocessorCount) const {
     const size_t blocks = (rows + rows_per_cta - 1) / rows_per_cta;
     const int all_sms = cuda::sm_count();
+    const bool reserved = multiprocessorCount > 0 && multiprocessorCount < all_sms;
+    const size_t ctas = static_cast<size_t>(reserved ? multiprocessorCount : all_sms) * ctas_per_sm;
+    const bool one_wave = reserved || ctas_per_cluster <= 2;
+    size_t clusters = one_wave ? ctas / ctas_per_cluster : ctas;
     if (resident_grid && uses_pipeline && ctas_per_cluster >= 3 && ctas_per_cluster <= 8) {
       // Observed active clusters of the persistent LayerNorm kernel on a 152-SM GB200,
       // indexed by the number of CTAs per cluster (3 through 8).
       constexpr std::array<size_t, 6> resident_clusters{46, 36, 28, 23, 15, 15};
       constexpr size_t reference_sms = 152;
-      const size_t clusters = resident_clusters[ctas_per_cluster - 3] * all_sms / reference_sms;
-      return std::min(blocks, std::max(size_t{1}, clusters));
+      const size_t cap = resident_clusters[ctas_per_cluster - 3] * all_sms / reference_sms;
+      clusters = std::min(clusters, cap);
     }
-    const bool reserved = multiprocessorCount > 0 && multiprocessorCount < all_sms;
-    const size_t ctas = static_cast<size_t>(reserved ? multiprocessorCount : all_sms) * ctas_per_sm;
-    const bool one_wave = reserved || ctas_per_cluster <= 2;
-    const size_t clusters = one_wave ? std::max<size_t>(1, ctas / ctas_per_cluster) : ctas;
-    return std::min(blocks, clusters);
+    return std::min(blocks, std::max(size_t{1}, clusters));
   }
 };
 

@@ -364,6 +364,10 @@ std::vector<SweepCase> make_cases() {
       }
     }
   }
+  // Partial column tiles in the two- and four-CTA RMSNorm backward layouts.
+  for (const size_t cols : {44040, 66552}) {
+    cases.push_back({Variant::RMSNorm, bf16, bf16, bf16, 257, cols, false, false, Dist::Uniform});
+  }
   // Reserved SMs: the kernels loop over row blocks with the same layouts.
   for (const Variant v : {Variant::LayerNorm, Variant::RMSNorm}) {
     cases.push_back({v, bf16, bf16, bf16, 96, 20608, false, false, Dist::Uniform, false, 8});

@@ -268,18 +268,23 @@ def _choose_layout(
     return min(options)[1] if options else None
 
 
-def _large_n_layout(cfg: NormBwdConfig, max_cluster_size: int, smem_limit: int):
+def _large_n_layout(cfg: NormBwdConfig, sm_arch: int, max_cluster_size: int, smem_limit: int):
     """Split wide 16-bit RMSNorm rows across CTAs to avoid spilling per-thread vectors."""
     if cfg.IS_LAYERNORM or cfg.WITH_ADD or cfg.ISIZE != 2 or cfg.DZSIZE != 2:
         return None
-    if cfg.N == 49152:
+    blackwell_bf16 = (
+        sm_arch in (100, 103)
+        and cfg.ITYPE is cfg.DZTYPE is cfg.WTYPE is cutlass.BFloat16
+        and not cfg.ZERO_CENTERED_GAMMA
+    )
+    if cfg.N == 49152 or (blackwell_bf16 and 44032 <= cfg.N <= 51200):
         k = 2
-    elif cfg.N == 65536:
+    elif cfg.N == 65536 or (blackwell_bf16 and 62464 <= cfg.N <= 66560):
         k = 4
     else:
         return None
     layout = NormBwdLayout(1, 1, 16, 1, k, 1, 2)
-    cta_cols = cfg.N // k
+    cta_cols = _cta_iters(math.ceil(cfg.N / (VEC * WARP)), layout.wn, k) * VEC * WARP
     data_bytes = layout.stages * cta_cols * (cfg.ISIZE + cfg.DZSIZE)
     if k > max_cluster_size or layout.smem_bytes(data_bytes, cta_cols, stats=1) > smem_limit:
         return None
@@ -355,7 +360,7 @@ class NormBwdKernel:
             max_cluster_size = _device_cluster_limit() if self.CLUSTER_LAUNCH else 1
             self.CLUSTER_LAUNCH = max_cluster_size > 1
             if self.CLUSTER_LAUNCH and cfg.BULK and sm_arch is not None:
-                layout = _large_n_layout(cfg, max_cluster_size, smem_limit)
+                layout = _large_n_layout(cfg, sm_arch, max_cluster_size, smem_limit)
         if layout is None:
             args = (cfg.N, cfg.NORM, cfg.WITH_ADD, cfg.ISIZE, cfg.WSIZE)
             msw = _hopper_max_sm_warps(sm_arch, cfg.N, cfg.NORM)
