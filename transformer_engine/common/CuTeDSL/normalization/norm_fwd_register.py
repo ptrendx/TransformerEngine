@@ -63,6 +63,7 @@ class NormFwdRegisterKernel:
         epsilon: Float32,
         first_block: Int32,
         masked: cutlass.Constexpr[bool],
+        stage_gamma: cutlass.Constexpr[bool],
     ):
         """High-precision or MXFP8 output of the CTA's row block first_block + blockIdx.x (or,
         with ROW_LOOP, of every gridDim.x-th row block), from registers, with row masks if
@@ -82,10 +83,10 @@ class NormFwdRegisterKernel:
         if cutlass.const_expr(self.ROW_LOOP):
             gdim, _, _ = cute.arch.grid_dim()
             for blk in cutlass.range(bidx, self._num_blocks(M), gdim):
-                amax = self._row_block(blk, *args, scale, amax, masked)
+                amax = self._row_block(blk, *args, scale, amax, masked, stage_gamma)
         else:
             blk = self._block(first_block, bidx, masked)
-            amax = self._row_block(blk, *args, scale, amax, masked)
+            amax = self._row_block(blk, *args, scale, amax, masked, stage_gamma)
         if cutlass.const_expr(self.cfg.FMT != "mxfp8" and self.cfg.WITH_AMAX):
             self._cta_amax_to_global(amax, mAmax, smem[2])
 
@@ -107,6 +108,7 @@ class NormFwdRegisterKernel:
         scale,
         amax,
         masked: cutlass.Constexpr[bool],
+        stage_gamma: cutlass.Constexpr[bool],
     ):
         """Normalize row block blk from registers; returns amax updated with its output."""
         M = mX.shape[0]
@@ -114,7 +116,6 @@ class NormFwdRegisterKernel:
         nvalid = self._num_valid(warp, rank)
         tX = self._rows_tile(mX, blk)
         mask_input = masked or not self.SWIZZLED_ROW_TILE
-        stage_gamma = self.GAMMA_CTAS > 0 and not masked
         if cutlass.const_expr(stage_gamma):
             mGamma = self._stage_gamma(mGamma, col0)
         xs = self._load_x(tX, row0, lrow0, col0, nvalid, M, mask_input)

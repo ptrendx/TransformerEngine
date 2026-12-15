@@ -610,11 +610,28 @@ class NormFwdKernel(
             # Keep the row masks in a separate launch for partial and padding blocks.
             full_blocks = M // self.ROWS
             if full_blocks > 0:
-                self._launch(tensors, stream, full_blocks, Int32(0), False, second)
+                args = (tensors, stream, full_blocks, Int32(0), False, second)
+                if cutlass.const_expr(self.sm_arch == 107 and self.GAMMA_CTAS > 0):
+                    # On Rubin, larger grids hide the latency of the direct gamma loads.
+                    if M <= 16384:
+                        self._launch(*args, stage_gamma=True)
+                    else:
+                        self._launch(*args)
+                else:
+                    self._launch(*args, stage_gamma=self.GAMMA_CTAS > 0)
             if full_blocks < num_blocks:
                 self._launch(tensors, stream, num_blocks - full_blocks, full_blocks, True, second)
 
-    def _launch(self, tensors, stream, grid_x, first_block, masked: bool, second: bool):
+    def _launch(
+        self,
+        tensors,
+        stream,
+        grid_x,
+        first_block,
+        masked: bool,
+        second: bool,
+        stage_gamma: bool = False,
+    ):
         """Launch the kernel (the second kernel of a two-pass format if second) for grid_x row
         blocks from first_block, compiled with row masks if masked."""
         mX, mGamma, mBeta, mZRow, mSRow, mZCol, mSCol, mMu, mRsigma, mAmax, epsilon = tensors
@@ -624,7 +641,8 @@ class NormFwdKernel(
             "stream": stream,
             "min_blocks_per_mp": self.CTAS_PER_SM if self.ROW_LOOP else self.MIN_CTAS_PER_SM,
         }
-        if self.GAMMA_CTAS and not masked:
+        # SM107 supports at most 1024 resident threads per SM.
+        if stage_gamma and (self.sm_arch != 107 or self.GAMMA_CTAS * self.THREADS <= 1024):
             config["min_blocks_per_mp"] = self.GAMMA_CTAS
         if self.CLUSTER_LAUNCH:
             config["cluster"] = [1, self.K, 1]
@@ -681,6 +699,7 @@ class NormFwdKernel(
                 epsilon,
                 first_block,
                 masked,
+                stage_gamma,
             ).launch(**config)
 
 

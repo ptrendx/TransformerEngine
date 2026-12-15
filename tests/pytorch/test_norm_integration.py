@@ -606,6 +606,22 @@ def test_rubin_rmsnorm_current_fp8_varied_rows():
             assert relative_error(out.dequantize(dtype=torch.float32), expected) < 0.035
 
 
+@pytest.mark.parametrize("cols", [4096, 7168])
+def test_rubin_rmsnorm_mxfp8_varied_rows(cols):
+    """Reuse one compiled width across the shared-gamma cutoff and compare exact MXFP8 bytes."""
+    if torch.cuda.get_device_capability() != (10, 7) or not cutedsl_enabled:
+        pytest.skip("Requires CuTeDSL normalization on SM107")
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    quantizer.optimize_for_gemm = True
+    x = alternating_unit_input(16512, cols, torch.bfloat16)
+    gamma = torch.linspace(0.5, 1.7, cols, device="cuda", dtype=x.dtype)
+    with cudnn_norm_fwd(False):
+        for rows in (16384, 16512, 16384):
+            out, _, rsigma = norm_fwd("rmsnorm", x[:rows], gamma, None, quantizer, eps=0.0)
+            torch.testing.assert_close(rsigma, torch.ones_like(rsigma), rtol=0, atol=0)
+            assert_quantized_buffers_equal(out, quantizer(x[:rows] * gamma))
+
+
 @contextlib.contextmanager
 def allow_cutedsl_fallback(expected):
     """Exercise a known fallback when the strict CuTeDSL diagnostic would stop dispatch."""
