@@ -19,6 +19,7 @@ import cutlass
 from cutlass import cute
 from cutlass import Float32, Int32
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
+from packaging.version import Version
 import tvm_ffi
 
 from transformer_engine.common.CuTeDSL.utils import (
@@ -80,6 +81,14 @@ class NormFwdVariant(IntEnum):
     EIGHT_WARP_ROW = 6
     INDEPENDENT_WARP_ROWS = 7
     SCALAR = 8
+
+
+def _supports_staged_gamma(sm_arch: Optional[int]) -> bool:
+    if sm_arch != 107:
+        return sm_arch in (100, 103)
+    # CuTeDSL's CUDA_VERSION omits the compiler build number.
+    compiler_version = getattr(cutlass, "_get_cuda_version", None)
+    return compiler_version is not None and Version(compiler_version()) >= Version("13.5.79")
 
 
 def _narrow_layout(cfg: NormFwdConfig, sm_arch: Optional[int], layout: NormFwdLayout):
@@ -343,14 +352,13 @@ class NormFwdKernel(
         # The kernels launched for few rows (WIDE, FEW_ROWS) prefetch gamma and beta.
         self.PREFETCH_PARAMS = few_rows and prefetch_params(prefetch_arch, self)
         if (
-            tuning_arch == 100
-            and self.SWIZZLED_ROW_TILE
+            self.SWIZZLED_ROW_TILE
             and (self.TR, self.RPT) == (1, 2)
             and not (few_rows or self.PARTIAL)
             and self.CPT <= 5
+            and _supports_staged_gamma(sm_arch)
         ):
-            # Bound register use while gamma is in flight. Two vectors per row
-            # leave room for more resident CTAs than the wider register tiles.
+            # Two vectors per thread per row leave room for more resident CTAs.
             if self.CPT == 2:
                 self.GAMMA_CTAS = max(8, 40 // w)
             else:
