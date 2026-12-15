@@ -152,6 +152,17 @@ class NormBwdLayout(NamedTuple):
     cps: int
     stages: int
 
+    def smem_bytes(self, data_bytes: int, cta_cols: int, stats: int) -> int:
+        """CTA data, pipeline barriers, reduction scratch and padding, in bytes."""
+        rows = self.wm * self.tr * self.rpt
+        return (
+            max(16, data_bytes)
+            + 8 * max(1, self.stages)
+            + 8 * stats * rows * (self.wn + 1)
+            + (4 * cta_cols * stats if self.wm > 1 else 0)
+            + 256
+        )
+
 
 def _cta_iters(iters: int, wn: int, k: int) -> int:
     """Column iterations of a CTA: the row's iterations spread over k CTAs of wn warps."""
@@ -181,6 +192,7 @@ def choose_layout(
     dzsize: Optional[int] = None,
     addsize: Optional[int] = None,
     max_cluster_size: int = MAX_CLUSTER_SIZE,
+    smem_limit: int = SMEM_LIMIT,
 ) -> NormBwdLayout:
     """Choose a layout, relaxing the warp limit if necessary. Raise ValueError if none fits."""
     if cols <= 0:
@@ -189,14 +201,16 @@ def choose_layout(
     # Rows too long for 2 row lanes per warp get 1 (and up to 255 idle columns).
     for msw in [max_sm_warps] + ([None] if max_sm_warps is not None else []):
         for tr in [row_lanes(cols)] + ([1] if row_lanes(cols) == 2 else []):
-            layout = _choose_layout(cols, tr, norm, col_bytes, pipeline, msw, max_cluster_size)
+            layout = _choose_layout(
+                cols, tr, norm, col_bytes, pipeline, msw, max_cluster_size, smem_limit
+            )
             if layout is not None:
                 return layout
     raise ValueError(f"hidden size {cols} is too large")
 
 
 def _choose_layout(
-    cols, tr, norm, col_bytes, pipeline, max_sm_warps, max_cluster_size
+    cols, tr, norm, col_bytes, pipeline, max_sm_warps, max_cluster_size, smem_limit
 ) -> Optional[NormBwdLayout]:
     """The default layout with tr row lanes per warp (see choose_layout), or None."""
     iters = math.ceil(cols / (VEC * (WARP // tr)))
@@ -222,7 +236,8 @@ def _choose_layout(
                 if cpt > max_cpt or 8 * idle > iters:
                     continue
                 wm = max(1, 4 // wn)
-                row_bytes = _cta_iters(iters, wn, k) * VEC * (WARP // tr) * col_bytes
+                cta_cols = _cta_iters(iters, wn, k) * VEC * (WARP // tr)
+                row_bytes = cta_cols * col_bytes
                 # On the direct pre-Hopper path, processing one row at a time limits
                 # register pressure when each thread handles many columns.
                 rows_per_thread = (1,) if max_cluster_size == 1 and cpt >= MAX_CPT else (1, 2)
@@ -232,17 +247,12 @@ def _choose_layout(
                     if pipeline and stages < 1:
                         continue
                     data_bytes = stages * stage_bytes
-                    # All shared memory of a CTA (see NormBwdKernel.SMEM_BYTES), and the 1 KiB the
-                    # driver reserves per CTA, must fit in the 228 KiB of an SM for cps CTAs.
-                    acc_bytes = 4 * _cta_iters(iters, wn, k) * VEC * (WARP // tr) * stats
-                    cta_bytes = (
-                        data_bytes
-                        + (acc_bytes if wm > 1 else 0)
-                        + 8 * stages
-                        + 8 * stats * wm * tr * rpt * (wn + 1)
-                        + 256
-                        + 1024
-                    )
+                    layout = NormBwdLayout(tr, rpt, wn, wm, k, 1, stages)
+                    smem = layout.smem_bytes(data_bytes, cta_cols, stats)
+                    if smem > smem_limit:
+                        continue
+                    # The opt-in block limit already excludes the driver reservation.
+                    cta_bytes = smem + 1024
                     cps = max_cps
                     if data_bytes > 0:
                         cps = max(1, min(max_cps, SMEM_DATA_BYTES // data_bytes))
@@ -252,25 +262,49 @@ def _choose_layout(
                     if max_sm_warps is not None and wn * wm * cps > max_sm_warps:
                         continue
                     key = (-stages, k, wn * wm * cps < 8, abs(cpt - target), -rpt, idle, wn)
-                    options.append((key, NormBwdLayout(tr, rpt, wn, wm, k, cps, stages)))
+                    options.append((key, layout._replace(cps=cps)))
         if options:
             break
     return min(options)[1] if options else None
 
 
-LARGE_N_MIN_SM_ARCH = 90
-LARGE_N_MAX_SM_ARCH = 107
-
-
-def _large_n_layout(cols: int, norm: str, with_add: bool, isize: int, wsize: int):
+def _large_n_layout(cfg: NormBwdConfig, max_cluster_size: int, smem_limit: int):
     """Split wide 16-bit RMSNorm rows across CTAs to avoid spilling per-thread vectors."""
-    if norm != "rmsnorm" or with_add or isize != 2 or wsize != 2:
+    if cfg.IS_LAYERNORM or cfg.WITH_ADD or cfg.ISIZE != 2 or cfg.DZSIZE != 2:
         return None
-    if cols == 49152:
-        return NormBwdLayout(1, 1, 16, 1, 2, 1, 2)
-    if cols == 65536:
-        return NormBwdLayout(1, 1, 16, 1, 4, 1, 2)
-    return None
+    if cfg.N == 49152:
+        k = 2
+    elif cfg.N == 65536:
+        k = 4
+    else:
+        return None
+    layout = NormBwdLayout(1, 1, 16, 1, k, 1, 2)
+    cta_cols = cfg.N // k
+    data_bytes = layout.stages * cta_cols * (cfg.ISIZE + cfg.DZSIZE)
+    if k > max_cluster_size or layout.smem_bytes(data_bytes, cta_cols, stats=1) > smem_limit:
+        return None
+    return layout
+
+
+def _device_cluster_limit() -> int:
+    """Portable cluster size on the current device, or one for a non-clustered launch."""
+    # pylint: disable=c-extension-no-member
+    from cuda.bindings import runtime as cudart  # pylint: disable=no-name-in-module
+
+    try:
+        err, device = cudart.cudaGetDevice()
+        if err != cudart.cudaError_t.cudaSuccess:
+            return 1
+        attr = cudart.cudaDeviceAttr
+        err, enabled = cudart.cudaDeviceGetAttribute(attr.cudaDevAttrClusterLaunch, device)
+        if err != cudart.cudaError_t.cudaSuccess or not enabled:
+            return 1
+        err, sms = cudart.cudaDeviceGetAttribute(attr.cudaDevAttrMultiProcessorCount, device)
+        if err == cudart.cudaError_t.cudaSuccess and sms > 0:
+            return min(MAX_CLUSTER_SIZE, sms)
+    except (AttributeError, RuntimeError):
+        pass
+    return 1
 
 
 # Hopper lowers each packed FP32 operation to two scalar instructions. Limiting warps
@@ -315,13 +349,13 @@ class NormBwdKernel:
         self.cfg = cfg
         self.LN = cfg.IS_LAYERNORM
         self.STATS = 2 if self.LN else 1
+        # cp.async.bulk and cluster launches require SM90 or newer.
         self.CLUSTER_LAUNCH = sm_arch is None or sm_arch >= 90
-        if (
-            layout is None
-            and (sm_arch is None or LARGE_N_MIN_SM_ARCH <= sm_arch <= LARGE_N_MAX_SM_ARCH)
-            and cfg.BULK
-        ):
-            layout = _large_n_layout(cfg.N, cfg.NORM, cfg.WITH_ADD, cfg.ISIZE, cfg.DZSIZE)
+        if layout is None:
+            max_cluster_size = _device_cluster_limit() if self.CLUSTER_LAUNCH else 1
+            self.CLUSTER_LAUNCH = max_cluster_size > 1
+            if self.CLUSTER_LAUNCH and cfg.BULK and sm_arch is not None:
+                layout = _large_n_layout(cfg, max_cluster_size, smem_limit)
         if layout is None:
             args = (cfg.N, cfg.NORM, cfg.WITH_ADD, cfg.ISIZE, cfg.WSIZE)
             msw = _hopper_max_sm_warps(sm_arch, cfg.N, cfg.NORM)
@@ -329,7 +363,8 @@ class NormBwdKernel:
                 "max_sm_warps": msw,
                 "dzsize": cfg.DZSIZE,
                 "addsize": cfg.ADDSIZE,
-                "max_cluster_size": MAX_CLUSTER_SIZE if self.CLUSTER_LAUNCH else 1,
+                "max_cluster_size": max_cluster_size,
+                "smem_limit": smem_limit,
             }
             # On SM120, staging wide rows can exceed the per-block shared memory limit.
             if self.CLUSTER_LAUNCH and cfg.BULK and sm_arch != 120:
@@ -374,13 +409,7 @@ class NormBwdKernel:
         self.TILE_DTYPES = [cfg.ITYPE, cfg.DZTYPE] + ([cfg.ADDTYPE] if cfg.WITH_ADD else [])
         self.STAGE_BYTES = self.ROWS * self.CTA_COLS * sum(self.TILE_SIZES)
         self.DATA_BYTES = max(16, stages * self.STAGE_BYTES)
-        self.SMEM_BYTES = (
-            self.DATA_BYTES
-            + 8 * max(1, stages)
-            + 4 * 2 * self.STATS * wm * self.WROWS * (wn + 1)
-            + (4 * self.CTA_COLS * self.STATS if wm > 1 else 0)
-            + 256
-        )
+        self.SMEM_BYTES = layout.smem_bytes(self.DATA_BYTES, self.CTA_COLS, self.STATS)
         if self.SMEM_BYTES > smem_limit:
             raise ValueError(
                 f"layout {layout} needs {self.SMEM_BYTES} bytes of shared memory, more than"

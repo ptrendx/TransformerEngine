@@ -95,22 +95,22 @@ struct NormBwdConfig {
   bool with_add;               // A residual gradient is added to dx (RMSNorm)
   uint32_t cols;               // Hidden size; kernels are specialized for it
   uint32_t align;              // Elements per global memory access: 1, 2, 4 or 8
-  uint32_t sm_arch = static_cast<uint32_t>(cuda::sm_arch());
+  uint32_t device;  // Cluster and shared-memory limits can differ even at the same SM version.
   NormBwdVariant variant = NormBwdVariant::kDefault;
 
-  // Bit layout: itype [3:0], wtype [7:4], flags [9:8], SM architecture [18:10] (9 bits),
+  // Bit layout: itype [3:0], wtype [7:4], flags [9:8], device [18:10] (9 bits),
   // normalization [19], gamma in weight type [20], log2 of align [22:21], dz type [26:23],
   // add type [30:27], split gradients [31], hidden size [62:32], two-grid [63].
   uint64_t to_id() const {
     static_assert(static_cast<uint32_t>(DType::kNumTypes) < 16,
                   "DType no longer fits in the 4 bits to_id() gives it.");
-    NVTE_CHECK(sm_arch < 512, "SM architecture no longer fits in the 9 bits to_id() gives it.");
+    NVTE_CHECK(device < 512, "CUDA device ordinal no longer fits in the 9 bits to_id() gives it.");
     const uint64_t flags =
         static_cast<uint64_t>(zero_centered_gamma) | (static_cast<uint64_t>(with_add) << 1);
     const uint64_t is_layernorm = norm == NVTE_Norm_Type::LayerNorm;
     const uint64_t log2_align = align >= 8 ? 3 : align >= 4 ? 2 : align >= 2 ? 1 : 0;
     return static_cast<uint64_t>(itype) | (static_cast<uint64_t>(wtype) << 4) | (flags << 8) |
-           (static_cast<uint64_t>(sm_arch) << 10) | (is_layernorm << 19) |
+           (static_cast<uint64_t>(device) << 10) | (is_layernorm << 19) |
            (static_cast<uint64_t>(gamma_in_weight_dtype) << 20) | (log2_align << 21) |
            (static_cast<uint64_t>(dztype) << 23) | (static_cast<uint64_t>(addtype) << 27) |
            (static_cast<uint64_t>(variant == NormBwdVariant::kSplitGradients) << 31) |
@@ -125,7 +125,7 @@ struct NormBwdConfig {
     key.append("cutedsl_")
         .append(norm_type_to_str(norm))
         .append("_bwd_sm")
-        .append(std::to_string(sm_arch))
+        .append(std::to_string(cuda::sm_arch(device)))
         .append("_")
         .append(to_string(itype))
         .append("_")
@@ -142,6 +142,9 @@ struct NormBwdConfig {
         .append(with_add ? "1" : "0")
         .append("_a")
         .append(std::to_string(align));
+    if (device != 0) {
+      key.append("_device").append(std::to_string(device));
+    }
     if (variant == NormBwdVariant::kSplitGradients) {
       key.append("_short_grid");
     } else if (variant == NormBwdVariant::kTwoGrid) {
@@ -164,7 +167,7 @@ struct NormBwdConfig {
           tvm::ffi::String(to_string(itype)), tvm::ffi::String(to_string(wtype)),
           zero_centered_gamma, gamma_in_weight_dtype, with_add, static_cast<int64_t>(cols),
           static_cast<int64_t>(align),
-          static_cast<int64_t>(cuda::max_shared_memory_per_block_optin()),
+          static_cast<int64_t>(cuda::max_shared_memory_per_block_optin(device)),
           tvm::ffi::String(to_string(dztype)), tvm::ffi::String(with_add ? to_string(addtype) : ""),
           variant == NormBwdVariant::kSplitGradients, variant == NormBwdVariant::kTwoGrid);
       return result.try_cast<int64_t>().value_or(0);
@@ -201,7 +204,8 @@ inline std::optional<NormBwdConfig> make_norm_bwd_cutedsl_config(
     const Tensor &dgamma, const Tensor *dbeta, const bool zero_centered_gamma,
     NormBwdVariant variant, std::string *reason) {
   const auto [rows, cols] = x.flat_2d_dims();
-  const int sm_arch = cuda::sm_arch();
+  const int device = cuda::current_device();
+  const int sm_arch = cuda::sm_arch(device);
   if (sm_arch != 80 && sm_arch != 86 && sm_arch != 89 && sm_arch != 90 &&
       (sm_arch < 100 || sm_arch >= 110) && sm_arch != 120) {
     *reason = "it requires compute capability 8.0, 8.6, 8.9, 9.0, 10.x or 12.0.";
@@ -248,6 +252,7 @@ inline std::optional<NormBwdConfig> make_norm_bwd_cutedsl_config(
     return std::nullopt;
   }
   NormBwdConfig config{};
+  config.device = device;
   config.norm = norm;
   config.itype = itype;
   config.wtype = wtype;

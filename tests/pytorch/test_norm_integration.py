@@ -735,6 +735,39 @@ def test_graph_capture_of_first_call(norm, add):
             assert torch.equal(replayed, eager)
 
 
+@pytest.mark.parametrize("cols, cluster, required", [(49152, 2, 197016), (65536, 4, 131480)])
+def test_wide_rmsnorm_backward_layout(monkeypatch, cols, cluster, required):
+    """A wide RMSNorm tile must fit the current device, including reduction scratch."""
+    bwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_bwd")
+    cfg = bwd.NormBwdConfig("rmsnorm", "BFloat16", "BFloat16", False, False, cols)
+    monkeypatch.setattr(bwd, "_device_cluster_limit", lambda: 8)
+    for limit in (required, required + 1):
+        kernel = bwd.NormBwdKernel(cfg, smem_limit=limit, sm_arch=108)
+        assert (kernel.WN, kernel.K, kernel.STAGES) == (16, cluster, 2)
+        assert kernel.SMEM_BYTES == required
+    for arch, limit in ((108, required - 1), (120, 99 * 1024)):
+        kernel = bwd.NormBwdKernel(cfg, smem_limit=limit, sm_arch=arch)
+        assert kernel.SMEM_BYTES <= limit
+        assert (kernel.WN, kernel.K, kernel.STAGES) != (16, cluster, 2)
+
+    unaligned = bwd.NormBwdConfig("rmsnorm", "BFloat16", "BFloat16", False, False, cols, align=4)
+    assert not bwd.NormBwdKernel(unaligned, sm_arch=108).PIPELINE
+    monkeypatch.setattr(bwd, "_device_cluster_limit", lambda: cluster - 1)
+    assert bwd.NormBwdKernel(cfg, sm_arch=108).K < cluster
+
+
+def test_rmsnorm_backward_without_clusters(monkeypatch):
+    """Missing cluster support disables the pipeline and multi-CTA layouts."""
+    bwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_bwd")
+    monkeypatch.setattr(bwd, "_device_cluster_limit", lambda: 1)
+    cfg = bwd.NormBwdConfig("rmsnorm", "Float16", "Float16", False, False, 49152)
+    kernel = bwd.NormBwdKernel(cfg, sm_arch=108)
+    assert kernel.K == 1 and not kernel.CLUSTER_LAUNCH and not kernel.PIPELINE
+    cfg = bwd.NormBwdConfig("rmsnorm", "Float16", "Float16", False, False, 65536)
+    with pytest.raises(ValueError, match="too large"):
+        bwd.NormBwdKernel(cfg, sm_arch=108)
+
+
 @pytest.mark.parametrize(
     "rows, cols, grid_x, grid_y",
     [(7, 131080, 24, 8), (8, 131080, 8, 17), (257, 90112, None, 6)],
