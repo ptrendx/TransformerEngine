@@ -31,6 +31,7 @@ struct NormCase {
   bool reserved_sms;  // the call may use fewer SMs than the device has (SM margin)
   DType otype;        // forward output or backward incoming gradient type
   bool zero_centered_gamma;
+  bool stats = false;  // Forward saves statistics for backward.
 };
 
 // Forward rules apply only to RMSNorm. LayerNorm forward has a fixed backend order.
@@ -107,6 +108,10 @@ struct Rule {
   Rule &rubin() {
     standard_gamma = true;
     return sm_archs(107, 107);
+  }
+  Rule &blackwell_bf16(DType output) {
+    standard_gamma = true;
+    return bf16_to(output).sm_archs(100, 100);
   }
   Rule &cols_not_multiple(size_t k) {
     cols_not_multiple_of = k;
@@ -330,7 +335,18 @@ const std::vector<Table> &tables() {
                    .sm_archs(100, 100),
                avoid(kFwd).only(kHP).rows(768, kAnySize).cols(0, 1023),
                avoid(kFwd).only(kHP).rows(8192, kAnySize).cols(0, 2047),
+               prefer(kFwd)
+                   .only(kHP)
+                   .blackwell_bf16(DType::kBFloat16)
+                   .cols(28673, kAnySize)
+                   .cols_not_multiple(256),
                avoid(kFwd).only(kHP).cols(28673, kAnySize),
+               avoid(kFwd)
+                   .only(kHP)
+                   .blackwell_bf16(DType::kBFloat16)
+                   .cols_multiple(256)
+                   .rows(1024, 1279)
+                   .cols(8192, 16384),
                avoid(kFwd)
                    .only(kHP)
                    .fp32(false)
@@ -345,6 +361,13 @@ const std::vector<Table> &tables() {
                    .rows(512, kAnySize)
                    .cols(65536, kAnySize)
                    .sm_archs(100, 100),
+               avoid(kFwd)
+                   .only(kFP8Delayed)
+                   .blackwell_bf16(DType::kFloat8E4M3)
+                   .reserved(false)
+                   .cols_multiple(512)
+                   .rows(2048, kAnySize)
+                   .cols(14848, 19456),
                avoid(kFwd)
                    .only(kFP8Delayed)
                    .fp32(false)
@@ -439,6 +462,18 @@ bool cutedsl_preferred(const NormCase &c) {
            c.format == NormFwdFormat::kHighPrecisionAmax;
   }
   const int arch = norm_tuning_arch();
+  if (arch == 100 && c.stage == kFwd && !c.zero_centered_gamma && c.itype == DType::kBFloat16 &&
+      c.wtype == DType::kBFloat16 && c.otype == DType::kFloat8E4M3) {
+    if (c.format == NormFwdFormat::kMXFP8Columnwise && !c.swizzled && c.stats) return true;
+    if (c.format == NormFwdFormat::kMXFP8Rowwise && c.rows >= 8192 && c.cols >= 256 &&
+        c.cols <= 1024 && c.rows % 128 == 0 && c.cols % 128 == 0) {
+      // For rowwise MXFP8, cuDNN can only produce compact scales without statistics.
+      const bool compact_inference = !c.stats && !c.swizzled;
+      if (!c.reserved_sms && c.cols <= 768) return false;
+      if (!compact_inference && c.cols >= 384) return true;
+      if (c.reserved_sms && c.cols > 768) return true;
+    }
+  }
   const Table *t = table_of(arch);
   return t == nullptr || decide(t->cutedsl, c, arch) ||
          (!c.zero_centered_gamma && prefer_bf16_with_margin(c, arch));
@@ -557,7 +592,8 @@ std::vector<NormRoute> norm_fwd_routes(NVTE_Norm_Type norm, const Tensor &x, con
                      gamma.data.dtype,
                      reserves_sms(multiprocessorCount),
                      z.data.dtype,
-                     zero_centered_gamma};
+                     zero_centered_gamma,
+                     stats};
     const bool cutedsl_first = !cutedsl || cutedsl_preferred(c) ||
                                bf16_fwd_variant(norm, x, gamma, z, multiprocessorCount,
                                                 zero_centered_gamma) != NormFwdVariant::kDefault;
