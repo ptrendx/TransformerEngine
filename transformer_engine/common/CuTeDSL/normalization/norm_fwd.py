@@ -192,6 +192,7 @@ class NormFwdKernel(
         self.TWO_PASS = cfg.FMT in ("nvfp4", "fp8_current")
         # CTAs per SM the kernels are compiled for (0: no bound, the compiler's choice).
         self.MIN_CTAS_PER_SM = 0
+        self.GAMMA_CTAS = 0
         default_tile = layout is None and tile is None
         if default_tile:
             tile = choose_tile(cfg.FMT, cfg.COLWISE, cfg.N, tuning_arch, cfg.NORM, cfg.INPUT_BYTES)
@@ -341,6 +342,20 @@ class NormFwdKernel(
             self.WIDE.MIN_CTAS_PER_SM = self.MIN_CTAS_PER_SM
         # The kernels launched for few rows (WIDE, FEW_ROWS) prefetch gamma and beta.
         self.PREFETCH_PARAMS = few_rows and prefetch_params(prefetch_arch, self)
+        if (
+            tuning_arch == 100
+            and self.SWIZZLED_ROW_TILE
+            and (self.TR, self.RPT) == (1, 2)
+            and not (few_rows or self.PARTIAL)
+            and self.CPT <= 5
+        ):
+            # Bound register use while gamma is in flight. Two vectors per row
+            # leave room for more resident CTAs than the wider register tiles.
+            if self.CPT == 2:
+                self.GAMMA_CTAS = max(8, 40 // w)
+            else:
+                target_warps = 36 if self.CPT == 3 or w == 7 else 32
+                self.GAMMA_CTAS = target_warps // w
         # FEW_ROWS: where gamma and beta would be prefetched and there is no WIDE kernel, the
         # same layout is also compiled with the prefetch, which __call__ launches for grids of at
         # most FEW_ROWS_CTAS_PER_SM CTAs per available SM.
@@ -599,6 +614,8 @@ class NormFwdKernel(
             "stream": stream,
             "min_blocks_per_mp": self.CTAS_PER_SM if self.ROW_LOOP else self.MIN_CTAS_PER_SM,
         }
+        if self.GAMMA_CTAS and not masked:
+            config["min_blocks_per_mp"] = self.GAMMA_CTAS
         if self.CLUSTER_LAUNCH:
             config["cluster"] = [1, self.K, 1]
         if self.TILE:

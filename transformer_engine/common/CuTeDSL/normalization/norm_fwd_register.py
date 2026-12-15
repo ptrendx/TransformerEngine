@@ -11,6 +11,7 @@ from typing import Optional
 import cutlass
 from cutlass import cute
 from cutlass import Float32, Int32, Int64
+from cutlass.memory import SmemAllocator
 
 from transformer_engine.common.CuTeDSL.utils import (
     fabs_f32,
@@ -26,6 +27,25 @@ from transformer_engine.common.CuTeDSL.normalization.norm_fwd_common import (
 class NormFwdRegisterKernel:
     """The register kernel of NormFwdKernel: high-precision, FP8 with delayed scaling and
     row-wise MXFP8 output (see NormFwdKernel.kernel)."""
+
+    @cute.jit
+    def _stage_gamma(self, mGamma, col0):
+        """Each thread issues and consumes its own 16-byte gamma copies."""
+        sGamma = SmemAllocator().allocate_tensor(
+            self.cfg.WTYPE, cute.make_layout((self.cfg.N,)), 16
+        )
+        copy = cute.make_copy_atom(
+            cute.nvgpu.cpasync.CopyG2SOp(), self.cfg.WTYPE, num_bits_per_copy=128
+        )
+        for j in cutlass.range_constexpr(self.CPT):
+            vec = (col0 + j * self.COLS_PER_ITER) // VEC
+            cute.copy(
+                copy,
+                cute.local_tile(mGamma, (VEC,), (vec,)),
+                cute.local_tile(sGamma, (VEC,), (vec,)),
+            )
+        cute.arch.cp_async_commit_group()
+        return sGamma
 
     @cute.kernel
     def kernel(
@@ -94,6 +114,9 @@ class NormFwdRegisterKernel:
         nvalid = self._num_valid(warp, rank)
         tX = self._rows_tile(mX, blk)
         mask_input = masked or not self.SWIZZLED_ROW_TILE
+        stage_gamma = self.GAMMA_CTAS > 0 and not masked
+        if cutlass.const_expr(stage_gamma):
+            mGamma = self._stage_gamma(mGamma, col0)
         xs = self._load_x(tX, row0, lrow0, col0, nvalid, M, mask_input)
         self._prefetch_params(mGamma, mBeta, col0, nvalid)
         is_mxfp8 = self.cfg.FMT == "mxfp8"
@@ -101,6 +124,8 @@ class NormFwdRegisterKernel:
             xs, tX, nvalid, col0, smem, row0, lrow0, warp, tr, tcl, M, epsilon, is_mxfp8, mask_input
         )
         self._store_stats(mMu, mus, mRsigma, rs, row0, warp, tcl, rank, M)
+        if cutlass.const_expr(stage_gamma):
+            cute.arch.cp_async_wait_group(0)
         args = (xs, mus, rs, mGamma, mBeta, row0, lrow0, col0, nvalid, M, blk)
         if cutlass.const_expr(is_mxfp8):
             self._mxfp8(*args, mZRow, mSRow, mZCol, mSCol, masked)
