@@ -815,6 +815,46 @@ def test_unsupported_arch_raises(norm, fmt):
         torch.cuda.synchronize()
 
 
+@pytest.mark.parametrize("arch", [100, 103, 107])
+def test_swizzled_mxfp8_rmsnorm_forward_layout(arch):
+    """Check the row-pair threshold and persistent grid for swizzled row-wise scales."""
+    fwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_fwd")
+
+    def kernel(cols, *, row_loop=False, swizzled=True, norm="rmsnorm", otype="Float8E4M3"):
+        cfg = fwd.NormFwdConfig(
+            norm,
+            "BFloat16",
+            "BFloat16",
+            otype,
+            "mxfp8",
+            rowwise=True,
+            colwise=False,
+            swizzled=swizzled,
+            with_amax=False,
+            zero_centered_gamma=False,
+            gamma_in_weight_dtype=False,
+            cols=cols,
+            row_loop=row_loop,
+        )
+        return fwd.NormFwdKernel(cfg, arch)
+
+    blackwell = arch in (100, 103)
+    assert kernel(7168, row_loop=True).TUNE_PERSISTENT_GRID == blackwell
+    assert not kernel(7168, row_loop=True, norm="layernorm").TUNE_PERSISTENT_GRID
+    assert not kernel(7168, row_loop=True, otype="Float8E5M2").TUNE_PERSISTENT_GRID
+    assert kernel(7168, swizzled=False).SMALL_N is None
+    if not blackwell:
+        assert kernel(7168).SMALL_N_MIN_ROWS == 8192
+        return
+    for cols in (7168, 7200):
+        layout = kernel(cols)
+        pair = layout.SMALL_N
+        assert layout.SMALL_N_MIN_ROWS == 5120
+        assert (pair.TR, pair.RPT, pair.W) == (1, 2, layout.W)
+    for cols in (4096, 4480, 7040):
+        assert kernel(cols).SMALL_N is None
+
+
 @pytest.mark.parametrize("kind", ["bf16", "fp8_current_row"])
 def test_persistent_rmsnorm_fwd_graph(kind):
     """A private occupancy probe preserves positive-margin outputs under caller capture."""

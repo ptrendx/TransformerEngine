@@ -388,10 +388,12 @@ class NormFwdKernel(
                 else (8192 if sm_arch == 107 and cfg.N >= 1280 else 4096)
             )
             self.SMALL_N = NormFwdKernel(cfg, sm_arch, layout=small_layout, row_warps=row_warps)
-        elif default_layout and self.SWIZZLED_ROW_TILE and self.ROWS == 1:
-            # A pair amortizes the weight loads and scale addressing once the grid is large.
-            self.SMALL_N_MIN_ROWS = 8192
-            self.SMALL_N = NormFwdKernel(cfg, sm_arch, NormFwdLayout(tr, 2, w, k))
+        elif default_layout and self.SWIZZLED_ROW_TILE:
+            # Two rows per thread amortize gamma loads and scale addressing on large grids.
+            wide_blackwell = tuning_arch == 100 and cfg.N > 4096
+            if self.ROWS == 1 or (wide_blackwell and tr == 2 and w == 8):
+                self.SMALL_N_MIN_ROWS = 5120 if wide_blackwell else 8192
+                self.SMALL_N = NormFwdKernel(cfg, sm_arch, NormFwdLayout(1, 2, w, k))
         self.TUNE_PERSISTENT_GRID = self.tunes_persistent_grid(tuning_arch)
 
     def _init_tile(self, tile: NormFwdTile):
@@ -462,7 +464,7 @@ class NormFwdKernel(
                 and cfg.OTYPE is cutlass.BFloat16
                 and not cfg.WITH_AMAX
             )
-        if cfg.ITYPE is not cutlass.BFloat16 or cfg.COLWISE or cfg.SWIZZLED:
+        if cfg.ITYPE is not cutlass.BFloat16 or cfg.COLWISE or (cfg.SWIZZLED and self.LN):
             return False
         return cfg.FMT == "nvfp4" or cfg.OTYPE is cutlass.Float8E4M3FN
 
