@@ -277,7 +277,11 @@ def _large_n_layout(cfg: NormBwdConfig, sm_arch: int, max_cluster_size: int, sme
         and cfg.ITYPE is cfg.DZTYPE is cfg.WTYPE is cutlass.BFloat16
         and not cfg.ZERO_CENTERED_GAMMA
     )
-    if cfg.N == 49152 or (blackwell_bf16 and 44032 <= cfg.N <= 51200):
+    # Above 49152 columns the two-CTA layout needs a seventh iteration per thread.
+    # Keep the generic layout for partial 128-column tiles in that range.
+    if cfg.N == 49152 or (
+        blackwell_bf16 and 44032 <= cfg.N <= 51200 and (cfg.N <= 49152 or cfg.N % 128 == 0)
+    ):
         k = 2
     elif cfg.N == 65536 or (blackwell_bf16 and 62464 <= cfg.N <= 66560):
         k = 4

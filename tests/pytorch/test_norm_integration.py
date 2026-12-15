@@ -787,6 +787,20 @@ def test_wide_rmsnorm_backward_layout(monkeypatch, sm_arch, cols, cluster, requi
         assert bwd.NormBwdKernel(cfg, sm_arch=sm_arch).K < cluster
 
 
+def test_wide_rmsnorm_backward_partial_columns(monkeypatch):
+    """Partial 128-column tiles use the generic layout above six iterations per thread."""
+    bwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_bwd")
+    monkeypatch.setattr(bwd, "_device_cluster_limit", lambda: 8)
+
+    def layout(cols):
+        cfg = bwd.NormBwdConfig("rmsnorm", "BFloat16", "BFloat16", False, False, cols)
+        kernel = bwd.NormBwdKernel(cfg, sm_arch=103)
+        return kernel.WN, kernel.K, kernel.STAGES
+
+    assert layout(49144) == layout(51072) == (16, 2, 2)
+    assert layout(51192) != (16, 2, 2)
+
+
 def test_rmsnorm_backward_without_clusters(monkeypatch):
     """Missing cluster support disables the pipeline and multi-CTA layouts."""
     bwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_bwd")
