@@ -57,12 +57,12 @@ from transformer_engine.common.CuTeDSL.utils import (
 )
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
     get_cvt_f32x2_to_fp8x2_func,
-    cvt_f32_to_fp8e8m0fnu,
     mul_f32x2_cvt_f32x4_to_fp8x4,
     mul_f32x2_cvt_packed16x4_to_fp8x4,
 )
 
 from .quantize_mxfp8_common import (
+    encode_mxfp8_scale,
     CUTEDSL_DEBUG_LOGGING,
     MXFP8QuantizeConfig,
     MXFP8QuantizeKernelBase,
@@ -339,7 +339,7 @@ def _quantize_rowwise_mxfp8(
         if cutlass.const_expr(FUSE_RELU):
             amax_r = cute.arch.fmax(amax_r, Float32(0.0))  # If relu, the amax is at least 0
 
-    biased_exp_r = cvt_f32_to_fp8e8m0fnu(amax_r * MAX_NORM_RCP)
+    biased_exp_r = encode_mxfp8_scale(amax_r, MAX_NORM_RCP)
 
     # mS_row_stage has logical shape (32, 2) and we have 64 threads where each is mapped to one scale factor
     # The TV layout is equivalent to TV layout with thr_layout=(32, 2):(2, 1), val_layout=(1,)
@@ -525,7 +525,7 @@ def _quantize_colwise_mxfp8(
     # Irregular shapes: skip when this stage's row range or this thread's
     # column lies past the input extents. TILE_Y == MXFP8_BLOCK_SCALING_SIZE so each stage
     # is exactly one scale-row; valid iff `tile_row_start < M`.
-    biased_exp_c = cvt_f32_to_fp8e8m0fnu(amax_c * MAX_NORM_RCP)
+    biased_exp_c = encode_mxfp8_scale(amax_c, MAX_NORM_RCP)
     # If the input shape is divisible by the tile size * tile num, then we won't access OOB regions for sure
     if cutlass.const_expr(SKIP_SCALE_BOUNDS):
         mS_col_stage[(0, tidx)] = biased_exp_c

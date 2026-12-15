@@ -48,11 +48,11 @@ from transformer_engine.common.CuTeDSL.activations import (
     sigmoid,
 )
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
-    cvt_f32_to_fp8e8m0fnu,
     get_cvt_f32x2_to_fp8x2_func,
     mul_f32x2_cvt_f32x4_to_fp8x4,
 )
 from .quantize_mxfp8_common import (
+    encode_mxfp8_scale,
     CUTEDSL_DEBUG_LOGGING,
     GATED_ACTIVATIONS,
     MXFP8GatedQuantizeConfig,
@@ -323,7 +323,7 @@ def gated_quantize_colwise_only(
         for t in cutlass.range_constexpr(1, THREADS_PER_MXFP8_BLOCK):
             block_amax = cute.arch.fmax(block_amax, sAmax[o, t, tx])
 
-        biased_exp = cvt_f32_to_fp8e8m0fnu(block_amax * MAX_NORM_RCP)
+        biased_exp = encode_mxfp8_scale(block_amax, MAX_NORM_RCP)
         if ty == 0:
             if cutlass.const_expr(SKIP_SCALE_BOUNDS):
                 mS_col_stages[o][(0, tx)] = biased_exp
@@ -440,7 +440,7 @@ def gated_quantize_rowwise_only(
 
     # Quantize each output (y in FWD, act_grad and gate_grad in BWD) and write the scale to the SMEM stage for this tile
     for o in cutlass.range_constexpr(NUM_OUT):
-        biased_exp = cvt_f32_to_fp8e8m0fnu(amax[o] * MAX_NORM_RCP)
+        biased_exp = encode_mxfp8_scale(amax[o], MAX_NORM_RCP)
         # Write the scale to the SMEM stage for this tile, if it is in bounds
         if cutlass.const_expr(SKIP_SCALE_BOUNDS):
             mS_row_stages[o][(ty, tx)] = biased_exp

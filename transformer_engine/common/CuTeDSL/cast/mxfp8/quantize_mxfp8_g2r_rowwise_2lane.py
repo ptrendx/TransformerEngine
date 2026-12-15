@@ -22,10 +22,10 @@ from transformer_engine.common.CuTeDSL.utils import (
     cvt_f32x2_to_bf16x2,
 )
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
-    cvt_f32_to_fp8e8m0fnu,
     mul_bf16x2x2_cvt_bf16x4_to_fp8x4,
 )
 from .quantize_mxfp8_common import (
+    encode_mxfp8_scale,
     MXFP8QuantizeConfig,
     MXFP8QuantizeKernelBase,
     activation_op,
@@ -220,7 +220,7 @@ def quantize_mxfp8_gmem_tile_rowwise_2lane(
         rX_tile_i32 = cute.recast_tensor(rX[None, tile_idx], Int32)
         rO_u32 = cute.recast_tensor(rO, Uint32)
         amax = extract_mx_block_amax(rX_tile_i32)
-        exponent = cvt_f32_to_fp8e8m0fnu(amax * MAX_NORM_RCP)
+        exponent = encode_mxfp8_scale(amax, MAX_NORM_RCP)
 
         # The even lane of each pair stores its block's scale byte, as cast_rowwise.cuh does.
         # A warp's stores coalesce in either layout: one 16-byte run when packed, four

@@ -46,11 +46,11 @@ from transformer_engine.common.CuTeDSL.utils import (
 )
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
     get_cvt_f32x2_to_fp8x2_func,
-    cvt_f32_to_fp8e8m0fnu,
     mul_f32x2_cvt_f32x4_to_fp8x4,
     mul_f32x2_cvt_packed16x4_to_fp8x4,
 )
 from .quantize_mxfp8_common import (
+    encode_mxfp8_scale,
     MXFP8QuantizeConfig,
     MXFP8_BLOCK_SCALING_SIZE,
     THREADS_PER_WARP,
@@ -123,7 +123,7 @@ def quantize_colwise_mxfp8_2d(
     if tidx % THREADS_PER_WARP == 0:
         sBlockAmax[tidx // THREADS_PER_WARP] = block_amax
 
-    biased_exp_c = cvt_f32_to_fp8e8m0fnu(block_amax * MAX_NORM_RCP)
+    biased_exp_c = encode_mxfp8_scale(block_amax, MAX_NORM_RCP)
     if cutlass.const_expr(SKIP_SCALE_BOUNDS):
         mS_col_stage[(0, tidx)] = biased_exp_c
     else:
@@ -288,7 +288,7 @@ def quantize_rowwise_mxfp8_2d(
         for w in cutlass.range_constexpr(1, NUM_WARPS):
             block_amax = cute.arch.fmax(block_amax, sWarpBlockAmax[(w, thread_x)])
 
-    biased_exp_r = cvt_f32_to_fp8e8m0fnu(block_amax * MAX_NORM_RCP)
+    biased_exp_r = encode_mxfp8_scale(block_amax, MAX_NORM_RCP)
     if cutlass.const_expr(SKIP_SCALE_BOUNDS):
         mS_row_stage[(thread_y, thread_x)] = biased_exp_r
     else:

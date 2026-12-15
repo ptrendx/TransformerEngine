@@ -27,10 +27,10 @@ from transformer_engine.common.CuTeDSL.utils import (
     pack_f32x2,
 )
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
-    cvt_f32_to_fp8e8m0fnu,
     mul_f32x2_cvt_packed16x4_to_fp8x4,
 )
 from .quantize_mxfp8_common import (
+    encode_mxfp8_scale,
     CUTEDSL_DEBUG_LOGGING,
     MXFP8QuantizeConfig,
     MXFP8QuantizeKernelBase,
@@ -169,7 +169,7 @@ def quantize_mxfp8_gmem_tile_rowwise_1lane(
             amax_2x = abs_max_x2(amax_2x, rX_i32[i])
         amax = cute.arch.fmax(fabs_f32(x2_lo_to_f32(amax_2x)), fabs_f32(x2_hi_to_f32(amax_2x)))
 
-        biased_exp = cvt_f32_to_fp8e8m0fnu(amax * MAX_NORM_RCP)
+        biased_exp = encode_mxfp8_scale(amax, MAX_NORM_RCP)
         if cutlass.const_expr(STASH_SCALE_TO_SMEM):
             sS_thread[0] = biased_exp
         else:
