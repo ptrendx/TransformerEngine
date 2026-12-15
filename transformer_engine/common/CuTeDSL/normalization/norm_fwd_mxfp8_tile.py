@@ -14,25 +14,16 @@ from cutlass import Float32, Int32
 from cutlass.memory import SmemAllocator
 
 from transformer_engine.common.CuTeDSL.utils import fabs_f32
-from transformer_engine.common.CuTeDSL.utils_fp8 import (
-    mul_f32x2_cvt_f32x4_to_fp8x4,
-    mul_f32x4_cvt_f32x4_to_fp8x4,
-)
-from transformer_engine.common.CuTeDSL.cast.mxfp8.quantize_mxfp8_common import (
-    scale_from_amax_f32,
-)
+from transformer_engine.common.CuTeDSL.utils_fp8 import quantize_fp8
 from transformer_engine.common.CuTeDSL.normalization.norm_fwd_common import (
     VEC,
     WARP,
     MXFP8_BLOCK,
     flag_if_inf,
-    keep_if_less,
     add_f32x2,
     sub_f32x2,
     fma_f32x2,
     splat_f32x2,
-    pack_fp8_with_broadcast_scale,
-    pack_fp8_with_elementwise_scales,
     sum_f32x2,
     ld_dsmem_f32,
 )
@@ -242,8 +233,6 @@ class NormFwdMxfp8TileKernel:
         col = col_base + vcol * VEC
         tZRow = self._rows_tile(mZRow, blk, 4) if cutlass.const_expr(self.cfg.ROWWISE) else None
         tZCol = self._rows_tile(mZCol, blk, 4)
-        row_mul_cvt = mul_f32x2_cvt_f32x4_to_fp8x4(self.cfg.OTYPE)
-        col_mul_cvt = mul_f32x4_cvt_f32x4_to_fp8x4(self.cfg.OTYPE)
         lrow0 = group * self.ROWS_PER_GROUP
         col_amax = cute.make_rmem_tensor(cute.make_layout((VEC,)), dtype=Float32)
         col_amax.fill(0.0)
@@ -257,15 +246,7 @@ class NormFwdMxfp8TileKernel:
                 for e in cutlass.range_constexpr(VEC):
                     col_amax[e] = cute.arch.fmax(col_amax[e], fabs_f32(y[e]))
             if cutlass.const_expr(self.cfg.ROWWISE):
-                amax = Float32(0.0)
-                for e in cutlass.range_constexpr(VEC):
-                    amax = self._block_max(amax, fabs_f32(y[e]))
-                amax = self._mask_amax(amax, row, M, col, masked)
-                # The 32-element block spans 4 neighbouring lanes.
-                amax = self._block_max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
-                amax = self._block_max(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
-                e8m0, mult = scale_from_amax_f32(amax, self.MAX_NORM_RCP)
-                words = pack_fp8_with_broadcast_scale(y, splat_f32x2(mult), row_mul_cvt)
+                e8m0, words = self._quantize_mxfp8_row(y, row, M, col, masked)
                 if row_ok:
                     if in_row:
                         self._store_u32s(tZRow, words, lrow, col // 4)
@@ -282,19 +263,11 @@ class NormFwdMxfp8TileKernel:
                 for h in cutlass.range_constexpr(1, self.GROUPS):
                     a = cute.arch.fmax(a, sAmax[h, vcol * VEC + e])
                 amaxes[e] = a
-        e8m0s = []
-        mults = []
-        for e in cutlass.range_constexpr(VEC):
-            amax = amaxes[e]
-            if cutlass.const_expr(self.COL_MASK):
-                amax = keep_if_less(amax, col, Int32(self.cfg.N))
-            e8m0, mult = scale_from_amax_f32(amax, self.MAX_NORM_RCP)
-            e8m0s.append(e8m0)
-            mults.append(mult)
+        e8m0s, mults = self._mxfp8_column_scales(amaxes, col)
         for i in cutlass.range(self.ROWS_PER_GROUP, unroll=2):
             lrow = lrow0 + i
             y = self._tile_normalized(sX, sStats, lrow, vcol, g, b)
-            words = pack_fp8_with_elementwise_scales(y, mults, col_mul_cvt)
+            words = quantize_fp8(y, mults, self.cfg.OTYPE)
             if self._row_ok(blk * self.ROWS + lrow, M, masked):
                 if in_row:
                     self._store_u32s(tZCol, words, lrow, col // 4)

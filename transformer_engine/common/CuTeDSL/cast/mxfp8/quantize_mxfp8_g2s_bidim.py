@@ -27,11 +27,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     exp2f_rcp,
     pack_f32x2,
 )
-from transformer_engine.common.CuTeDSL.utils_fp8 import (
-    cvt_f32_to_fp8e8m0fnu,
-    mul_f32x2_cvt_f32x4_to_fp8x4,
-    mul_f32x4_cvt_f32x4_to_fp8x4,
-)
+from transformer_engine.common.CuTeDSL.utils_fp8 import quantize_fp8
 from .quantize_mxfp8_common import (
     CUTEDSL_DEBUG_LOGGING,
     MXFP8QuantizeConfig,
@@ -39,6 +35,8 @@ from .quantize_mxfp8_common import (
     MXFP8_BLOCK_SCALING_SIZE,
     THREADS_PER_WARP,
     derive_swizzled_scale_layout,
+    encode_mxfp8_scale,
+    scale_from_amax_f32,
 )
 
 
@@ -67,9 +65,6 @@ def quantize_mxfp8_smem_tile_bidimensional(
     (rowwise and colwise alike) go to staging slots whose flush targets are past-N
     padding columns of the respective scale tensors.
     """
-    mul_cvt4 = mul_f32x2_cvt_f32x4_to_fp8x4(FP8_DTYPE)
-    mul_cvt4_elemwise = mul_f32x4_cvt_f32x4_to_fp8x4(FP8_DTYPE)
-
     _, tv_layout = cute.make_layout_tv(
         thr_layout=cute.make_layout(((MXFP8_BLOCK_SCALING_SIZE, 1), WARPS_PER_CTA)),  # ((32, 1) 2)
         val_layout=cute.make_layout((1, MXFP8_BLOCK_SCALING_SIZE)),
@@ -138,46 +133,10 @@ def quantize_mxfp8_smem_tile_bidimensional(
             col_hi = cute.arch.warp_redux_sync(a_hi, kind="fmax")
             with cute.arch.elect_one():
                 sColReduce_2x[i] = pack_f32x2(col_lo, col_hi)
-
-        # Compute the rowwise scale factor
         row_amax = cute.arch.fmax(
             fabs_f32(x2_lo_to_f32(row_amax2)), fabs_f32(x2_hi_to_f32(row_amax2))
         )
-        row_exp = cvt_f32_to_fp8e8m0fnu(row_amax * MAX_NORM_RCP)
-        row_inv = exp2f_rcp(row_exp)
-        tSsS_row_tile[0] = row_exp
-        cute.arch.sync_warp()
-
-        # Compute the colwise scale factor (only handle the one that belongs to this thread / lane)
-        col_exp = cvt_f32_to_fp8e8m0fnu(sColReduce_warp[lane] * MAX_NORM_RCP)
-        tSsS_col_tile[0] = col_exp
-        sColReduce_warp[lane] = exp2f_rcp(col_exp)
-        cute.arch.sync_warp()
-
-        row_scale_2x = pack_f32x2(row_inv, row_inv)
-        # Vectorized multiply-and-convert: 4 f32 → 4 fp8
-        for j in cutlass.range_constexpr(MXFP8_BLOCK_SCALING_SIZE // 4):
-            # Vectorized load for 4 columnwise scale factors from SMEM to RMEM
-            col_inv4 = cute.make_rmem_tensor(4, Float32)
-            cute.autovec_copy(sColReduce[j, None], col_inv4)  # LDS.128, warp-broadcast
-            p01 = rX_2x[2 * j]
-            p23 = rX_2x[2 * j + 1]
-            f0 = x2_lo_to_f32(p01)
-            f1 = x2_hi_to_f32(p01)
-            f2 = x2_lo_to_f32(p23)
-            f3 = x2_hi_to_f32(p23)
-            # For rowwise quantized values, they use the same scale for all 4 elements,
-            # so we can just pass two row_inv to mul_cvt4 to apply it to all 4 elements at once.
-            rO_row_u32[j] = mul_cvt4(f0, f1, f2, f3, row_scale_2x)
-            # For columnwise quantized values, each element has its own scale; the
-            # elementwise variant fuses the per-element multiply into the cvt sequence.
-            rO_col_u32[j] = mul_cvt4_elemwise(
-                f0, f1, f2, f3, col_inv4[0], col_inv4[1], col_inv4[2], col_inv4[3]
-            )
-        cute.autovec_copy(rO_row, tXsO_row)
-        cute.autovec_copy(rO_col, tXsO_col)
     else:
-        # If input is fp32, take this slow path and process it normally without packing
         rX = cute.make_rmem_tensor(MXFP8_BLOCK_SCALING_SIZE, Float32)
         cute.autovec_copy(tXsX, rX)
 
@@ -191,44 +150,30 @@ def quantize_mxfp8_smem_tile_bidimensional(
             with cute.arch.elect_one():
                 sColReduce_warp[c] = col_amax
 
-        # Compute the rowwise scale factor
-        row_exp = cvt_f32_to_fp8e8m0fnu(row_amax * MAX_NORM_RCP)
-        row_inv = exp2f_rcp(row_exp)
-        tSsS_row_tile[0] = row_exp  # rowwise scale (this row-block, staged in smem)
-        cute.arch.sync_warp()
+    row_exp, row_inv = scale_from_amax_f32(row_amax, MAX_NORM_RCP)
+    tSsS_row_tile[0] = row_exp
+    cute.arch.sync_warp()
 
-        # Compute the colwise scale factor (only handle the one that belongs to this thread / lane)
-        col_exp = cvt_f32_to_fp8e8m0fnu(sColReduce_warp[lane] * MAX_NORM_RCP)
-        tSsS_col_tile[0] = col_exp  # colwise scale (this thread's column)
-        sColReduce_warp[lane] = exp2f_rcp(col_exp)
-        cute.arch.sync_warp()
+    # Each lane computes the scale of one column and broadcasts its reciprocal via SMEM.
+    col_exp = encode_mxfp8_scale(sColReduce_warp[lane], MAX_NORM_RCP)
+    tSsS_col_tile[0] = col_exp
+    sColReduce_warp[lane] = exp2f_rcp(col_exp)
+    cute.arch.sync_warp()
 
-        row_scale_2x = pack_f32x2(row_inv, row_inv)
-        # Vectorized multiply-and-convert: 4 f32 → 4 fp8
-        for j in cutlass.range_constexpr(MXFP8_BLOCK_SCALING_SIZE // 4):
-            # Vectorized load for 4 columnwise scale factors from SMEM to RMEM
-            col_inv4 = cute.make_rmem_tensor(4, Float32)
-            cute.autovec_copy(sColReduce[j, None], col_inv4)
-            offset = 4 * j
-            # For rowwise quantized values, they use the same scale for all 4 elements,
-            # so we can just pass two row_inv to mul_cvt4 to apply it to all 4 elements at once.
-            rO_row_u32[j] = mul_cvt4(
-                rX[offset], rX[offset + 1], rX[offset + 2], rX[offset + 3], row_scale_2x
-            )
-            # For columnwise quantized values, each element has its own scale; the
-            # elementwise variant fuses the per-element multiply into the cvt sequence.
-            rO_col_u32[j] = mul_cvt4_elemwise(
-                rX[offset],
-                rX[offset + 1],
-                rX[offset + 2],
-                rX[offset + 3],
-                col_inv4[0],
-                col_inv4[1],
-                col_inv4[2],
-                col_inv4[3],
-            )
-        cute.autovec_copy(rO_row, tXsO_row)
-        cute.autovec_copy(rO_col, tXsO_col)
+    row_scale_2x = pack_f32x2(row_inv, row_inv)
+    for j in cutlass.range_constexpr(MXFP8_BLOCK_SCALING_SIZE // 4):
+        col_inv4 = cute.make_rmem_tensor(4, Float32)
+        cute.autovec_copy(sColReduce[j, None], col_inv4)
+        if cutlass.const_expr(is_packed16(DTYPE)):
+            p01 = rX_2x[2 * j]
+            p23 = rX_2x[2 * j + 1]
+            values = [x2_lo_to_f32(p01), x2_hi_to_f32(p01), x2_lo_to_f32(p23), x2_hi_to_f32(p23)]
+        else:
+            values = [rX[4 * j + i] for i in range(4)]
+        rO_row_u32[j] = quantize_fp8(values, row_scale_2x, FP8_DTYPE)[0]
+        rO_col_u32[j] = quantize_fp8(values, [col_inv4[i] for i in range(4)], FP8_DTYPE)[0]
+    cute.autovec_copy(rO_row, tXsO_row)
+    cute.autovec_copy(rO_col, tXsO_col)
 
 
 class MXFP8QuantizeBidimensionalG2SKernel(MXFP8QuantizeKernelBase):

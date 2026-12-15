@@ -105,9 +105,15 @@ def dactivation_op(activation: str, activation_table: str):
 
 
 @cute.jit
+def encode_mxfp8_scale(amax: Float32, MAX_NORM_RCP: cutlass.Constexpr[float]):
+    """Encode the MXFP8 block scale without computing its reciprocal."""
+    return cvt_f32_to_fp8e8m0fnu(amax * Float32(MAX_NORM_RCP))
+
+
+@cute.jit
 def scale_from_amax_f32(amax: Float32, MAX_NORM_RCP: cutlass.Constexpr[float]):
     """The E8M0 scale of a block with this amax, and its FP32 reciprocal."""
-    biased = cvt_f32_to_fp8e8m0fnu(amax * Float32(MAX_NORM_RCP))
+    biased = encode_mxfp8_scale(amax, MAX_NORM_RCP)
     return biased, exp2f_rcp(biased)
 
 

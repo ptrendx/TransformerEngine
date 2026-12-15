@@ -182,6 +182,29 @@ def mul_f32x4_cvt_f32x4_to_fp8x4(fp8_dtype, relu: bool = False) -> Callable[...,
     return _build_mul_f32x4_cvt_f32x4_to_fp8x4(fp8_dtype, relu)
 
 
+@cute.jit
+def quantize_fp8(values, scale, fp8_dtype: cutlass.Constexpr[type]):
+    """Pack a multiple of four FP32 values into FP8 words, low byte first.
+
+    Pass pack_f32x2(s, s) to broadcast a scale across the fragment, or a sequence
+    of FP32 scales to apply one per value.
+    """
+    assert len(values) % 4 == 0
+    broadcast = isinstance(scale, Int64)
+    if cutlass.const_expr(broadcast):
+        convert = mul_f32x2_cvt_f32x4_to_fp8x4(fp8_dtype)
+    else:
+        assert len(scale) == len(values)
+        convert = mul_f32x4_cvt_f32x4_to_fp8x4(fp8_dtype)
+    words = []
+    for i in cutlass.range_constexpr(0, len(values), 4):
+        if cutlass.const_expr(broadcast):
+            words.append(convert(*values[i : i + 4], scale))
+        else:
+            words.append(convert(*values[i : i + 4], *scale[i : i + 4]))
+    return words
+
+
 def mul_bf16x2x2_cvt_bf16x4_to_fp8x4(fp8_dtype) -> Callable[..., Uint32]:
     """Return a multiply/cast for two BF16 pairs, producing four packed FP8 bytes.
 

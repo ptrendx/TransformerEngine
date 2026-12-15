@@ -19,10 +19,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     x2_lo_to_f32_f16,
     x2_hi_to_f32_f16,
 )
-from transformer_engine.common.CuTeDSL.utils_fp8 import (
-    mul_f32x2_cvt_f32x4_to_fp8x4,
-    mul_f32x4_cvt_f32x4_to_fp8x4,
-)
+from transformer_engine.common.CuTeDSL.utils_fp8 import quantize_fp8
 from transformer_engine.common.CuTeDSL.cast.mxfp8.quantize_mxfp8_common import (
     scale_from_amax_f32,
 )
@@ -44,8 +41,6 @@ from transformer_engine.common.CuTeDSL.normalization.norm_fwd_common import (
     widen_x2,
     round_x2_to_16bit,
     splat_f32x2,
-    pack_fp8_with_broadcast_scale,
-    pack_fp8_with_elementwise_scales,
     unpack_f32x2,
     sum_f32x2,
     warp_max_f32,
@@ -725,7 +720,6 @@ class NormFwdBlocks:
         param_offset=None,
     ):
         """Quantize FP32 y with a tensor scale; update amax for delayed scaling if requested."""
-        mul_cvt = mul_f32x2_cvt_f32x4_to_fp8x4(self.cfg.OTYPE)
         scale2 = splat_f32x2(scale)
         delayed = self.cfg.FMT == "fp8_delayed"
         tZ = self._rows_tile(mZ, blk, 4)
@@ -738,7 +732,7 @@ class NormFwdBlocks:
                 for r in cutlass.range_constexpr(self.RPT):
                     row = row0 + r * self.TR
                     y = self._normalize_f32(xs[r][j], mus[r], rs[r], g, b)
-                    words = pack_fp8_with_broadcast_scale(y, scale2, mul_cvt)
+                    words = quantize_fp8(y, scale2, self.cfg.OTYPE)
                     if row < M:
                         if cutlass.const_expr(delayed and self.cfg.WITH_AMAX):
                             for e in cutlass.range_constexpr(VEC):
@@ -755,6 +749,36 @@ class NormFwdBlocks:
         if cutlass.const_expr(self.COL_MASK):
             amax = keep_if_less(amax, col, Int32(self.cfg.N))
         return amax
+
+    @cute.jit
+    def _quantize_mxfp8_row(self, y, row, M, col, masked: cutlass.Constexpr[bool]):
+        """Four column lanes share the 32-element row block's scale."""
+        amax = Float32(0.0)
+        for e in cutlass.range_constexpr(VEC):
+            amax = self._block_max(amax, fabs_f32(y[e]))
+        amax = self._mask_amax(amax, row, M, col, masked)
+        amax = self._block_max(amax, cute.arch.shuffle_sync_bfly(amax, offset=self.TR))
+        amax = self._block_max(amax, cute.arch.shuffle_sync_bfly(amax, offset=2 * self.TR))
+        e8m0, mult = scale_from_amax_f32(amax, self.MAX_NORM_RCP)
+        return e8m0, quantize_fp8(y, splat_f32x2(mult), self.cfg.OTYPE)
+
+    @cute.jit
+    def _mxfp8_column_scales(self, amaxes, col):
+        """Combine per-lane maxima across the row lanes of each column block."""
+        e8m0s = []
+        mults = []
+        for e in cutlass.range_constexpr(VEC):
+            amax = amaxes[e]
+            if cutlass.const_expr(self.COL_MASK):
+                amax = keep_if_less(amax, col, Int32(self.cfg.N))
+            offset = 1
+            while offset < self.TR:
+                amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=offset))
+                offset *= 2
+            e8m0, mult = scale_from_amax_f32(amax, self.MAX_NORM_RCP)
+            e8m0s.append(e8m0)
+            mults.append(mult)
+        return e8m0s, mults
 
     @cute.jit
     def _mxfp8_vector(
@@ -780,8 +804,6 @@ class NormFwdBlocks:
         row, or with masked, its rows past M): the data of such vectors is not written, and they
         count as zeros in the block amaxes. Their scaling factors are written as zero padding if
         the scales are GEMM-swizzled, and not at all if they are compact."""
-        row_mul_cvt = mul_f32x2_cvt_f32x4_to_fp8x4(self.cfg.OTYPE)
-        col_mul_cvt = mul_f32x4_cvt_f32x4_to_fp8x4(self.cfg.OTYPE)
         in_row = self._in_row(col)
         g = self._load_gamma(mGamma, col, in_row, j)
         b = self._load_beta(mBeta, col, in_row, j)
@@ -799,15 +821,7 @@ class NormFwdBlocks:
                 else:
                     col_amax = [cute.arch.fmax(col_amax[e], fabs_f32(y[e])) for e in range(VEC)]
             if cutlass.const_expr(self.cfg.ROWWISE):
-                amax = Float32(0.0)
-                for e in cutlass.range_constexpr(VEC):
-                    amax = self._block_max(amax, fabs_f32(y[e]))
-                amax = self._mask_amax(amax, row, M, col, masked)
-                # The 32-element block spans 4 neighbouring column lanes.
-                amax = self._block_max(amax, cute.arch.shuffle_sync_bfly(amax, offset=self.TR))
-                amax = self._block_max(amax, cute.arch.shuffle_sync_bfly(amax, offset=2 * self.TR))
-                e8m0, mult = scale_from_amax_f32(amax, self.MAX_NORM_RCP)
-                words = pack_fp8_with_broadcast_scale(y, splat_f32x2(mult), row_mul_cvt)
+                e8m0, words = self._quantize_mxfp8_row(y, row, M, col, masked)
                 row_ok = self._row_ok(row, M, masked)
                 if row_ok:
                     if in_row:
@@ -818,23 +832,10 @@ class NormFwdBlocks:
                     else:
                         self._store_scale(mSRow, row, col // MXFP8_BLOCK, e8m0, row_ok, col, in_row)
         if cutlass.const_expr(self.cfg.COLWISE):
-            # Column amax over the 32 rows: RPT registers, then the TR row lanes.
-            e8m0s = []
-            mults = []
-            for e in cutlass.range_constexpr(VEC):
-                amax = col_amax[e]
-                if cutlass.const_expr(self.COL_MASK):
-                    amax = keep_if_less(amax, col, Int32(self.cfg.N))
-                offset = 1
-                while offset < self.TR:
-                    amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=offset))
-                    offset *= 2
-                e8m0, mult = scale_from_amax_f32(amax, self.MAX_NORM_RCP)
-                e8m0s.append(e8m0)
-                mults.append(mult)
+            e8m0s, mults = self._mxfp8_column_scales(col_amax, col)
             for r in cutlass.range_constexpr(self.RPT):
                 y = self._normalize_f32(xr[r], mus[r], rs[r], g, b)
-                words = pack_fp8_with_elementwise_scales(y, mults, col_mul_cvt)
+                words = quantize_fp8(y, mults, self.cfg.OTYPE)
                 if self._row_ok(row0 + r * self.TR, M, masked):
                     if in_row:
                         self._store_u32s(tZCol, words, lrow0 + r * self.TR, col // 4)

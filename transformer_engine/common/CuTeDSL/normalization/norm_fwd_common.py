@@ -8,7 +8,7 @@ work decomposition.
 """
 
 import math
-from typing import Callable, NamedTuple, Optional
+from typing import NamedTuple, Optional
 
 import cutlass
 from cutlass import cute
@@ -220,32 +220,6 @@ def sum_f32x2(pair: Int64) -> Float32:
     """The sum of the two values of a pair."""
     lo, hi = unpack_f32x2(pair)
     return lo + hi
-
-
-@cute.jit
-def pack_fp8_with_broadcast_scale(
-    values, scale_2x: Int64, mul_cvt: cutlass.Constexpr[Callable[..., Uint32]]
-):
-    """Scale eight FP32 values by a broadcast scale and pack them in two FP8 words."""
-    return [
-        mul_cvt(values[0], values[1], values[2], values[3], scale_2x),
-        mul_cvt(values[4], values[5], values[6], values[7], scale_2x),
-    ]
-
-
-@cute.jit
-def pack_fp8_with_elementwise_scales(
-    values, scales, mul_cvt: cutlass.Constexpr[Callable[..., Uint32]]
-):
-    """Scale eight FP32 values elementwise and pack them in two FP8 words."""
-    return [
-        mul_cvt(
-            values[0], values[1], values[2], values[3], scales[0], scales[1], scales[2], scales[3]
-        ),
-        mul_cvt(
-            values[4], values[5], values[6], values[7], scales[4], scales[5], scales[6], scales[7]
-        ),
-    ]
 
 
 @cute.jit
