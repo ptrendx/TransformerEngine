@@ -112,6 +112,9 @@ class NormFwdRegisterKernel:
     ):
         """Normalize row block blk from registers; returns amax updated with its output."""
         M = mX.shape[0]
+        if cutlass.const_expr(self.INTERLEAVE_TILES > 0):
+            # Remap the logical block after the persistent loop has chosen it.
+            blk = self._interleave_cta_rows(blk, M // self.ROWS)
         row0, lrow0, col0, warp, tr, tcl, rank = self._coords(blk)
         nvalid = self._num_valid(warp, rank)
         tX = self._rows_tile(mX, blk)

@@ -55,13 +55,15 @@ def make_inputs(norm, rows, cols, dtype=torch.bfloat16, seed=1234):
     return x.to(dtype), gamma.to(dtype), (beta.to(dtype) if norm == "layernorm" else None)
 
 
-def norm_fwd(norm, x, gamma, beta, quantizer, otype=None, with_stats=True, eps=EPS):
+def norm_fwd(norm, x, gamma, beta, quantizer, otype=None, with_stats=True, eps=EPS, sm_margin=0):
     """tex.layernorm_fwd / tex.rmsnorm_fwd: (output, mu, rsigma); mu is None for RMSNorm."""
     otype = TORCH_TO_TE[x.dtype] if otype is None else otype
     if norm == "layernorm":
-        out = tex.layernorm_fwd(x, gamma, beta, eps, None, quantizer, otype, 0, False, with_stats)
+        out = tex.layernorm_fwd(
+            x, gamma, beta, eps, None, quantizer, otype, sm_margin, False, with_stats
+        )
     else:
-        out = tex.rmsnorm_fwd(x, gamma, eps, None, quantizer, otype, 0, False, with_stats)
+        out = tex.rmsnorm_fwd(x, gamma, eps, None, quantizer, otype, sm_margin, False, with_stats)
     torch.cuda.synchronize()
     return out
 
@@ -639,6 +641,41 @@ def test_rubin_rmsnorm_mxfp8_varied_rows(cols):
             assert_quantized_buffers_equal(out, quantizer(x[:rows] * gamma))
 
 
+@pytest.mark.parametrize(
+    "norm,cols,rows,rowwise,colwise,margin",
+    [
+        ("layernorm", 7168, 4096, True, False, 0),
+        ("rmsnorm", 4096, 8192, True, False, 12),
+        ("rmsnorm", 4096, 4096, True, True, 0),
+        ("rmsnorm", 4096, 4096, False, True, 0),
+    ],
+)
+def test_rubin_mxfp8_interleaved_rows(norm, cols, rows, rowwise, colwise, margin):
+    """Reuse one width across complete swizzle groups, padding and a partial row pair."""
+    if torch.cuda.get_device_capability() != (10, 7) or not cutedsl_enabled:
+        pytest.skip("Requires CuTeDSL normalization on SM107")
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=colwise)
+    quantizer.optimize_for_gemm = True
+    delta = 32 if colwise else 1
+    # Opposite signs give exact zero means. Powers of two give exact inverse RMS
+    # while varying both the saved statistics and the payload across rows.
+    signs = torch.randint(2, (rows + delta, cols // 2), dtype=torch.int8, device="cuda") * 2 - 1
+    units = torch.stack((signs, -signs), dim=-1).flatten(1).bfloat16()
+    scale = torch.exp2(torch.arange(rows + delta, device="cuda", dtype=torch.float32) % 3)
+    x = units * scale.bfloat16()[:, None]
+    gamma = torch.linspace(0.5, 1.7, cols, device="cuda", dtype=x.dtype)
+    beta = torch.zeros_like(gamma) if norm == "layernorm" else None
+    with cudnn_norm_fwd(False):
+        for m in (rows - delta, rows, rows + delta, rows):
+            out, mu, rsigma = norm_fwd(
+                norm, x[:m], gamma, beta, quantizer, eps=0.0, sm_margin=margin
+            )
+            if norm == "layernorm":
+                torch.testing.assert_close(mu, torch.zeros_like(mu), rtol=0, atol=0)
+            torch.testing.assert_close(rsigma, scale[:m].reciprocal(), rtol=0, atol=0)
+            assert_quantized_buffers_equal(out, quantizer(units[:m] * gamma))
+
+
 @contextlib.contextmanager
 def allow_cutedsl_fallback(expected):
     """Exercise a known fallback when the strict CuTeDSL diagnostic would stop dispatch."""
@@ -925,7 +962,9 @@ def test_swizzled_mxfp8_rmsnorm_forward_layout(arch):
     """Check the row-pair threshold and persistent grid for swizzled row-wise scales."""
     fwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_fwd")
 
-    def kernel(cols, *, row_loop=False, swizzled=True, norm="rmsnorm", otype="Float8E4M3"):
+    def kernel(
+        cols, *, row_loop=False, swizzled=True, norm="rmsnorm", otype="Float8E4M3", colwise=False
+    ):
         cfg = fwd.NormFwdConfig(
             norm,
             "BFloat16",
@@ -933,7 +972,7 @@ def test_swizzled_mxfp8_rmsnorm_forward_layout(arch):
             otype,
             "mxfp8",
             rowwise=True,
-            colwise=False,
+            colwise=colwise,
             swizzled=swizzled,
             with_amax=False,
             zero_centered_gamma=False,
@@ -948,6 +987,12 @@ def test_swizzled_mxfp8_rmsnorm_forward_layout(arch):
     assert not kernel(7168, row_loop=True, norm="layernorm").TUNE_PERSISTENT_GRID
     assert not kernel(7168, row_loop=True, otype="Float8E5M2").TUNE_PERSISTENT_GRID
     assert kernel(7168, swizzled=False).SMALL_N is None
+    assert kernel(7168, swizzled=False).INTERLEAVE_TILES == 0
+    assert kernel(7168, otype="Float8E5M2").INTERLEAVE_TILES == 0
+    assert kernel(7168, colwise=True, norm="layernorm").INTERLEAVE_TILES == 0
+    assert kernel(7168, colwise=True).INTERLEAVE_TILES == (0 if blackwell else 32)
+    assert kernel(7168, row_loop=True).INTERLEAVE_TILES == (0 if blackwell else 32)
+    assert kernel(7168).SMALL_N.INTERLEAVE_TILES == (0 if blackwell else 64)
     if not blackwell:
         assert kernel(7168).SMALL_N_MIN_ROWS == 8192
         return

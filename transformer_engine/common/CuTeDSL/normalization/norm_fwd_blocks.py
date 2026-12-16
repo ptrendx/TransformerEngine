@@ -70,6 +70,20 @@ class NormFwdBlocks:
         return first_block + bidx
 
     @cute.jit
+    def _interleave_cta_rows(self, index, count=None):
+        """Visit each 128-row tile before its next CTA updates the same scale sector.
+        Leave incomplete groups in order. Omit count only for known complete groups."""
+        tiles = self.INTERLEAVE_TILES
+        blocks_per_tile = 128 // self.ROWS
+        group = blocks_per_tile * tiles
+        start = (index // group) * group
+        mapped = start + (index % tiles) * blocks_per_tile + (index % group) // tiles
+        if cutlass.const_expr(count is not None):
+            if index // group >= count // group:
+                mapped = index
+        return mapped
+
+    @cute.jit
     def _row_ok(self, row, M: Int32, masked: cutlass.Constexpr[bool]):
         """Whether a row is a row of the tensor (True if the row block is known to be full)."""
         if cutlass.const_expr(not masked):

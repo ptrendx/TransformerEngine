@@ -77,6 +77,7 @@ class NormFwdMxfp8TileKernel:
         epsilon: Float32,
         first_block: Int32,
         masked: cutlass.Constexpr[bool],
+        interleave: cutlass.Constexpr[bool],
     ):
         """MXFP8 output with column-wise data (row blocks as in kernel). The CTA reads its
         columns of the 32-row block once, into registers, computes the row sums from them and
@@ -93,7 +94,10 @@ class NormFwdMxfp8TileKernel:
                 self._tile_rows(blk, *args, masked)
                 self._end_tile_block()
         else:
-            self._tile_rows(self._block(first_block, bidx, masked), *args, masked)
+            blk = self._block(first_block, bidx, masked)
+            if cutlass.const_expr(interleave):
+                blk = self._interleave_cta_rows(blk)
+            self._tile_rows(blk, *args, masked)
             self._end_tile_block()
 
     @cute.jit

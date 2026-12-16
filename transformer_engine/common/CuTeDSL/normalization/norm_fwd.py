@@ -210,6 +210,7 @@ class NormFwdKernel(
         self.TILE = tile is not None
         if self.TILE:
             self._init_tile(tile)
+            self.INTERLEAVE_TILES = self._interleave_tiles()
             # FEW_ROWS: the default tile (without reserved SMs) is also compiled with the
             # decomposition of few_rows_tile, which __call__ launches for grids of at most one CTA
             # per FEW_ROWS_TILE_SM_FRACTION available SMs.
@@ -406,6 +407,29 @@ class NormFwdKernel(
                 self.SMALL_N_MIN_ROWS = 5120 if wide_blackwell else 8192
                 self.SMALL_N = NormFwdKernel(cfg, sm_arch, NormFwdLayout(1, 2, w, k))
         self.TUNE_PERSISTENT_GRID = self.tunes_persistent_grid(tuning_arch)
+        self.INTERLEAVE_TILES = self._interleave_tiles()
+
+    def _interleave_tiles(self):
+        """Number of 128-row scale tiles to visit concurrently on Rubin."""
+        cfg = self.cfg
+        if self.sm_arch != 107 or not self.ZERO_PADDING or self.STREAM:
+            return 0
+        if (
+            cfg.ZERO_CENTERED_GAMMA
+            or cfg.ITYPE not in (cutlass.BFloat16, Float32)
+            or cfg.WTYPE is not cutlass.BFloat16
+            or cfg.OTYPE is not cutlass.Float8E4M3FN
+        ):
+            return 0
+        if self.TILE:
+            return 32 if self.IS_BF16 and not (self.LN or self.ROW_LOOP) and cfg.N >= 4096 else 0
+        if self.K != 1 or cfg.N < 3072:
+            return 0
+        # CTAs 32 rows apart update the same scale sector. Separate these
+        # stores by 1024 CTA indices for both single rows and RMSNorm pairs.
+        if self.ROWS == 1:
+            return 32
+        return 64 if self.ROWS == 2 and not self.LN else 0
 
     def _init_tile(self, tile: NormFwdTile):
         """The attributes of the shared-memory kernel (see mxfp8_tile_kernel)."""
@@ -599,7 +623,16 @@ class NormFwdKernel(
             self._launch(tensors, stream, num_blocks, Int32(0), True, False)
         else:
             if full_blocks > 0:
-                self._launch(tensors, stream, full_blocks, Int32(0), False, False)
+                # Checking each cluster on the device slows down this kernel.
+                # Select the unguarded permutation only for whole groups.
+                args = (tensors, stream, full_blocks, Int32(0), False, False)
+                if cutlass.const_expr(self.INTERLEAVE_TILES > 0):
+                    if full_blocks % ((128 // self.ROWS) * self.INTERLEAVE_TILES) == 0:
+                        self._launch(*args, interleave=True)
+                    else:
+                        self._launch(*args)
+                else:
+                    self._launch(*args)
             if full_blocks < num_blocks:
                 self._launch(tensors, stream, num_blocks - full_blocks, full_blocks, True, False)
 
@@ -642,6 +675,7 @@ class NormFwdKernel(
         masked: bool,
         second: bool,
         stage_gamma: bool = False,
+        interleave: bool = False,
     ):
         """Launch the kernel (the second kernel of a two-pass format if second) for grid_x row
         blocks from first_block, compiled with row masks if masked."""
@@ -671,6 +705,7 @@ class NormFwdKernel(
                 epsilon,
                 first_block,
                 masked,
+                interleave,
             ).launch(**config, smem=self.SMEM_BYTES)
         elif self.TWO_PASS and second:
             self.quantize_kernel(
