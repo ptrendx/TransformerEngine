@@ -469,6 +469,9 @@ class NormFwdKernel(
         self.COLS_PER_ITER = 0
         self.IDLE = False
         self.TAIL = cols * k != cfg.N
+        self.WARP_STATS = self.sm_arch == 107 and not self.LN and k > 1
+        # Smaller tiles can lose occupancy when X stays live across the row reductions.
+        self.OVERLAP_TILE_STORES = self.WARP_STATS and cols == 1024
         self.PARTIAL = self.TAIL
         self.COL_MASK = self.TAIL
         self.STREAM = False

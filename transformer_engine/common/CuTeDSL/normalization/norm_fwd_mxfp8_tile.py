@@ -53,11 +53,17 @@ class NormFwdMxfp8TileKernel:
         sX = storage.x.get_tensor(
             cute.make_layout((self.ROWS, self.CTA_COLS), stride=(self.CTA_COLS, 1))
         )
-        sAmax = storage.amax.get_tensor(
-            cute.make_layout((max(1, self.GROUPS), self.CTA_COLS), stride=(self.CTA_COLS, 1))
-            if self.GROUPS > 1
-            else cute.make_layout((4,))
-        )
+        if cutlass.const_expr(self.GROUPS == 1):
+            amax_layout = cute.make_layout((4,))
+        elif cutlass.const_expr(self.WARP_STATS):
+            # Consecutive lanes access the same element of consecutive vectors.
+            amax_layout = cute.make_layout(
+                (self.GROUPS, (VEC, self.VECS_PER_ROW)),
+                stride=(self.CTA_COLS, (self.VECS_PER_ROW, 1)),
+            )
+        else:
+            amax_layout = cute.make_layout((self.GROUPS, self.CTA_COLS), stride=(self.CTA_COLS, 1))
+        sAmax = storage.amax.get_tensor(amax_layout)
         sStats = storage.stats.get_tensor(cute.make_layout((2 * self.ROWS,)))
         sPart = storage.part.get_tensor(cute.make_layout((2 * self.ROWS,)))
         return sX, sAmax, sStats, sPart
@@ -186,10 +192,8 @@ class NormFwdMxfp8TileKernel:
                 if flag_if_inf(plain) != Int32(0):
                     scaled = self._sum_of_squares(xs[i], self.SSQ_SCALE)
                 sums1.append(scaled)
-            for q in cutlass.range_constexpr(self.VECS_PER_LANE):
-                cute.autovec_copy(
-                    xs[i][q], cute.local_tile(sX, (1, VEC), (lrows[i], q * WARP + lane))
-                )
+            if cutlass.const_expr(not self.OVERLAP_TILE_STORES):
+                self._stage_tile_row(sX, lrows[i], lane, xs[i])
         stat_sums = [sums1, sums2] if cutlass.const_expr(self.LN) else [sums1]
         for t in cutlass.range_constexpr(len(stat_sums)):
             for i in cutlass.range_constexpr(self.ROWS_PER_WARP):
@@ -206,17 +210,27 @@ class NormFwdMxfp8TileKernel:
                     for i in cutlass.range_constexpr(self.ROWS_PER_WARP):
                         sPart[t * self.ROWS + lrows[i]] = stat_sums[t][i]
             cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()
-            for t in cutlass.range_constexpr(len(stat_sums)):
+            if cutlass.const_expr(self.OVERLAP_TILE_STORES):
+                # Stage the input for quantization while the cluster barrier completes.
                 for i in cutlass.range_constexpr(self.ROWS_PER_WARP):
+                    self._stage_tile_row(sX, lrows[i], lane, xs[i])
+            cute.arch.cluster_wait()
+            # One warp can read all 32 partial sums from a rank with consecutive lanes.
+            if cutlass.const_expr(self.WARP_STATS):
+                lrows = [lane]
+            reader = warp == 0 if cutlass.const_expr(self.WARP_STATS) else True
+            for t in cutlass.range_constexpr(len(stat_sums)):
+                for i in cutlass.range_constexpr(len(lrows)):
                     s = Float32(0.0)
-                    for k in cutlass.range_constexpr(self.K):
-                        s = s + ld_dsmem_f32(sPart.iterator, k, t * self.ROWS + lrows[i])
+                    if reader:
+                        for k in cutlass.range_constexpr(self.K):
+                            s = s + ld_dsmem_f32(sPart.iterator, k, t * self.ROWS + lrows[i])
                     stat_sums[t][i] = s
             # No CTA may exit while the others read its partial sums: wait at the end.
             cute.arch.cluster_arrive_relaxed()
-        if lane == 0:
-            for i in cutlass.range_constexpr(self.ROWS_PER_WARP):
+        writer = warp == 0 if cutlass.const_expr(self.WARP_STATS) else lane == 0
+        if writer:
+            for i in cutlass.range_constexpr(len(lrows)):
                 row = blk * self.ROWS + lrows[i]
                 if cutlass.const_expr(self.LN):
                     mu, rs = self._ln_row_stats(
@@ -268,7 +282,8 @@ class NormFwdMxfp8TileKernel:
                     a = cute.arch.fmax(a, sAmax[h, vcol * VEC + e])
                 amaxes[e] = a
         e8m0s, mults = self._mxfp8_column_scales(amaxes, col)
-        for i in cutlass.range(self.ROWS_PER_GROUP, unroll=2):
+        unroll = 4 if cutlass.const_expr(self.WARP_STATS) else 2
+        for i in cutlass.range(self.ROWS_PER_GROUP, unroll=unroll):
             lrow = lrow0 + i
             y = self._tile_normalized(sX, sStats, lrow, vcol, g, b)
             words = quantize_fp8(y, mults, self.cfg.OTYPE)
@@ -281,6 +296,11 @@ class NormFwdMxfp8TileKernel:
             row_ok = self._row_ok(blk * self.ROWS, M, masked)
             for e in cutlass.range_constexpr(VEC):
                 self._store_scale(mSCol, blk, col + e, e8m0s[e], row_ok, col, in_row)
+
+    @cute.jit
+    def _stage_tile_row(self, sX, lrow, lane, fragments):
+        for q in cutlass.range_constexpr(self.VECS_PER_LANE):
+            cute.autovec_copy(fragments[q], cute.local_tile(sX, (1, VEC), (lrow, q * WARP + lane)))
 
     @cute.jit
     def _tile_normalized(self, sX, sStats, lrow, vcol, g, b):
