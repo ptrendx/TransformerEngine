@@ -592,6 +592,23 @@ def test_modules_request_statistics_only_for_backward(kind, norm, fp8, monkeypat
         assert all(call == (True, True) for call in calls_params), calls_params
 
 
+@pytest.mark.parametrize(
+    "cols,threshold", [(4352, 2048), (6144, 2048), (6656, 8192), (7168, 2048), (7296, 2048)]
+)
+def test_rubin_rmsnorm_bf16_varied_rows(cols, threshold):
+    """Exercise both layouts, including an incomplete row pair, with one compiled width."""
+    if torch.cuda.get_device_capability() != (10, 7) or not cutedsl_enabled:
+        pytest.skip("Requires CuTeDSL normalization on SM107")
+    x, gamma, _ = make_inputs("rmsnorm", threshold + 1, cols)
+    expected_rsigma = torch.rsqrt(x.float().square().mean(dim=-1) + EPS)
+    expected = x.float() * expected_rsigma[:, None] * gamma.float()
+    with cudnn_norm_fwd(False):
+        for rows in (threshold - 1, threshold, threshold + 1, threshold - 1):
+            out, _, rsigma = norm_fwd("rmsnorm", x[:rows], gamma, None, None)
+            torch.testing.assert_close(rsigma, expected_rsigma[:rows], rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(out.float(), expected[:rows], rtol=0.008, atol=0.004)
+
+
 def test_rubin_rmsnorm_current_fp8_varied_rows():
     """Reuse one compiled width on either side of the independent-row threshold."""
     if torch.cuda.get_device_capability() != (10, 7) or not cutedsl_enabled:

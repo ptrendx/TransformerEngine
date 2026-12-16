@@ -388,6 +388,17 @@ class NormFwdKernel(
                 else (8192 if sm_arch == 107 and cfg.N >= 1280 else 4096)
             )
             self.SMALL_N = NormFwdKernel(cfg, sm_arch, layout=small_layout, row_warps=row_warps)
+        elif default_layout and rubin_hp and self.IS_BF16 and not (self.LN or cfg.ROW_LOOP):
+            self.SMALL_N_MIN_ROWS = 2048
+            # Pair rows to reuse gamma. For nearby widths where a pair would cost
+            # too many registers, use four warps on one row.
+            if self.ROWS == 1 and cfg.N % 256 == 0 and 4352 <= cfg.N <= 6144:
+                self.SMALL_N = NormFwdKernel(cfg, sm_arch, layout._replace(rpt=2))
+            elif 6528 <= cfg.N <= 7296 and cfg.N % 128 == 0:
+                self.SMALL_N = NormFwdKernel(cfg, sm_arch, NormFwdLayout(1, 1, 4, 1))
+                # Four warps need a larger grid to beat an eight-warp single-row CTA.
+                if self.ROWS == 1 and w == 8:
+                    self.SMALL_N_MIN_ROWS = 8192
         elif default_layout and self.SWIZZLED_ROW_TILE:
             # Two rows per thread amortize gamma loads and scale addressing on large grids.
             wide_blackwell = tuning_arch == 100 and cfg.N > 4096
