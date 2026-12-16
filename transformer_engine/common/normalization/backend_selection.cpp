@@ -31,7 +31,8 @@ struct NormCase {
   bool reserved_sms;  // the call may use fewer SMs than the device has (SM margin)
   DType otype;        // forward output or backward incoming gradient type
   bool zero_centered_gamma;
-  bool stats = false;  // Forward saves statistics for backward.
+  bool stats = false;    // Forward saves statistics for backward.
+  bool rowwise = false;  // A columnwise MXFP8 output may also have rowwise data.
 };
 
 // Forward rules apply only to RMSNorm. LayerNorm forward has a fixed backend order.
@@ -246,15 +247,6 @@ const std::vector<Table> &tables() {
           .rows(4096, kAnySize)
           .rows_multiple(4)
           .cols(1024, 1024),
-      // Keep the native kernel where its columnwise MXFP8 tiles are faster by over 3%.
-      avoid(kFwd)
-          .only(kMXFP8Col)
-          .bf16_to(DType::kFloat8E4M3)
-          .swizzled_scales(false)
-          .reserved(false)
-          .rows(2048, 2048)
-          .cols(6144, 7168)
-          .cols_multiple(128),
       prefer(kFwd)
           .only(kMXFP8Row)
           .bf16_to(DType::kFloat8E4M3)
@@ -465,8 +457,14 @@ bool cutedsl_preferred(const NormCase &c) {
            c.format == NormFwdFormat::kHighPrecisionAmax;
   }
   const int arch = norm_tuning_arch();
-  if (arch == 100 && c.stage == kFwd && !c.zero_centered_gamma && c.itype == DType::kBFloat16 &&
-      c.wtype == DType::kBFloat16 && c.otype == DType::kFloat8E4M3) {
+  const bool bf16_to_e4m3 = c.stage == kFwd && !c.zero_centered_gamma &&
+                            c.itype == DType::kBFloat16 && c.wtype == DType::kBFloat16 &&
+                            c.otype == DType::kFloat8E4M3;
+  if (arch == 107 && bf16_to_e4m3 && c.format == NormFwdFormat::kMXFP8Columnwise && c.rowwise &&
+      c.stats && !c.reserved_sms && c.rows < 512 && c.cols <= 8192) {
+    return true;
+  }
+  if (arch == 100 && bf16_to_e4m3) {
     if (c.format == NormFwdFormat::kMXFP8Columnwise && !c.swizzled && c.stats) return true;
     if (c.format == NormFwdFormat::kMXFP8Rowwise && c.rows >= 8192 && c.cols >= 256 &&
         c.cols <= 1024 && c.rows % 128 == 0 && c.cols % 128 == 0) {
@@ -596,7 +594,8 @@ std::vector<NormRoute> norm_fwd_routes(NVTE_Norm_Type norm, const Tensor &x, con
                      reserves_sms(multiprocessorCount),
                      z.data.dtype,
                      zero_centered_gamma,
-                     stats};
+                     stats,
+                     z.has_data()};
     const bool cutedsl_first = !cutedsl || cutedsl_preferred(c) ||
                                bf16_fwd_variant(norm, x, gamma, z, multiprocessorCount,
                                                 zero_centered_gamma) != NormFwdVariant::kDefault;

@@ -867,6 +867,69 @@ def test_rmsnorm_backward_without_clusters(monkeypatch):
         bwd.NormBwdKernel(cfg, sm_arch=108)
 
 
+def graph_kernel_params(graph):
+    """Return the launch parameters of the kernels captured in a CUDA graph."""
+    from cuda.bindings import driver  # pylint: disable=import-outside-toplevel
+
+    handle = driver.CUgraph(graph.raw_cuda_graph())
+    status, _, count = driver.cuGraphGetNodes(handle)
+    assert status == driver.CUresult.CUDA_SUCCESS
+    status, nodes, _ = driver.cuGraphGetNodes(handle, count)
+    assert status == driver.CUresult.CUDA_SUCCESS
+    kernels = []
+    for node in nodes:
+        status, node_type = driver.cuGraphNodeGetType(node)
+        assert status == driver.CUresult.CUDA_SUCCESS
+        if node_type == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            status, params = driver.cuGraphKernelNodeGetParams(node)
+            assert status == driver.CUresult.CUDA_SUCCESS
+            kernels.append(params)
+    return kernels
+
+
+@pytest.mark.parametrize(
+    "rows, cols, swizzled",
+    [
+        (384, 8192, False),
+        (511, 7168, True),
+        (512, 7168, False),
+        (2048, 6144, False),
+        (2048, 7168, False),
+    ],
+)
+def test_rubin_dual_mxfp8_rmsnorm(rows, cols, swizzled, monkeypatch):
+    """Automatic dispatch uses one clustered kernel for both MXFP8 directions."""
+    if torch.cuda.get_device_capability() != (10, 7) or not cutedsl_enabled:
+        pytest.skip("Requires CuTeDSL normalization on SM107")
+    if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
+        pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
+    x, gamma, _ = make_inputs("rmsnorm", rows, cols)
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    quantizer.optimize_for_gemm = swizzled
+
+    def forward():
+        return tex.rmsnorm_fwd(x, gamma, EPS, None, quantizer, tex.DType.kBFloat16, 0, False)
+
+    try:
+        with monkeypatch.context() as environment:
+            environment.delenv("NVTE_NORM_FWD_USE_CUDNN", raising=False)
+            CORE_LIB.nvte_reset_cudnn_norm_selection()
+            eager, _, _ = forward()
+            graph = torch.cuda.CUDAGraph(keep_graph=True)
+            with torch.cuda.graph(graph):
+                out, _, rsigma = forward()
+            graph.replay()
+    finally:
+        CORE_LIB.nvte_reset_cudnn_norm_selection()
+
+    grids = [(p.gridDimX, p.gridDimY) for p in graph_kernel_params(graph)]
+    assert grids == [((rows + 31) // 32, cols // 1024)]
+    assert_quantized_buffers_equal(out, eager)
+    torch.testing.assert_close(
+        rsigma, (x.float().square().mean(1) + EPS).rsqrt(), rtol=1e-5, atol=0
+    )
+
+
 @pytest.mark.parametrize(
     "rows, cols, margin, grid_x, grid_y",
     [
@@ -891,7 +954,6 @@ def test_wide_bf16_layernorm_backward(rows, cols, margin, grid_x, grid_y, monkey
         grid_x = max(1, min(resident, (sms - margin) // grid_y))
     if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
         pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
-    from cuda.bindings import driver  # pylint: disable=import-outside-toplevel
 
     x, gamma, _ = make_inputs("layernorm", rows, cols)
     dz = torch.randn_like(x)
@@ -921,19 +983,7 @@ def test_wide_bf16_layernorm_backward(rows, cols, margin, grid_x, grid_y, monkey
     for grad, ref in zip(actual, expected):
         torch.testing.assert_close(grad, ref.to(grad.dtype), atol=0.002, rtol=0.008)
     assert all(grad.shape == ref.shape for grad, ref in zip(captured, expected))
-    handle = driver.CUgraph(graph.raw_cuda_graph())
-    status, _, count = driver.cuGraphGetNodes(handle)
-    assert status == driver.CUresult.CUDA_SUCCESS
-    status, nodes, _ = driver.cuGraphGetNodes(handle, count)
-    assert status == driver.CUresult.CUDA_SUCCESS
-    grids = []
-    for node in nodes:
-        status, node_type = driver.cuGraphNodeGetType(node)
-        assert status == driver.CUresult.CUDA_SUCCESS
-        if node_type == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
-            status, params = driver.cuGraphKernelNodeGetParams(node)
-            assert status == driver.CUresult.CUDA_SUCCESS
-            grids.append((params.gridDimX, params.gridDimY))
+    grids = [(p.gridDimX, p.gridDimY) for p in graph_kernel_params(graph)]
     assert (grid_x, grid_y) in grids
 
 
@@ -1054,7 +1104,6 @@ def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin, short_g
         pytest.skip("The SM margin must leave at least one SM available")
     if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
         pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
-    from cuda.bindings import driver  # pylint: disable=import-outside-toplevel
 
     if mixed_input or short_grid:
         sm_count = torch.cuda.get_device_properties("cuda").multi_processor_count
@@ -1091,22 +1140,10 @@ def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin, short_g
             if beta is not None:
                 expected = expected + beta
             torch.testing.assert_close(output[0][-1], expected.bfloat16(), atol=2e-3, rtol=8e-3)
-            handle = driver.CUgraph(graph.raw_cuda_graph())
-            status, _, count = driver.cuGraphGetNodes(handle)
-            assert status == driver.CUresult.CUDA_SUCCESS
-            status, nodes, _ = driver.cuGraphGetNodes(handle, count)
-            assert status == driver.CUresult.CUDA_SUCCESS
-            kernels = 0
-            for node in nodes:
-                status, node_type = driver.cuGraphNodeGetType(node)
-                assert status == driver.CUresult.CUDA_SUCCESS
-                if node_type == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
-                    kernels += 1
-                    if mixed_input or margin or short_grid:
-                        status, params = driver.cuGraphKernelNodeGetParams(node)
-                        assert status == driver.CUresult.CUDA_SUCCESS
-                        eight_warps = (mixed_input and rows >= cutoff) or (
-                            short_grid and rows <= cutoff
-                        )
-                        assert params.blockDimX == (256 if eight_warps else 128)
-            assert kernels == 1, f"{norm} with {rows} rows captured {kernels} kernel launches"
+            kernels = graph_kernel_params(graph)
+            assert (
+                len(kernels) == 1
+            ), f"{norm} with {rows} rows captured {len(kernels)} kernel launches"
+            if mixed_input or margin or short_grid:
+                eight_warps = (mixed_input and rows >= cutoff) or (short_grid and rows <= cutoff)
+                assert kernels[0].blockDimX == (256 if eight_warps else 128)
