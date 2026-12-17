@@ -677,6 +677,18 @@ def safely_set_viewless_tensor_data(tensor: torch.Tensor, new_data_tensor: torch
     tensor.data = new_data_tensor
 
 
+_CUTEDSL_DISABLED = os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND") == "0"
+
+
+def needs_norm_input_cast(dtype: torch.dtype, weight_dtype: torch.dtype) -> bool:
+    """Match a 16-bit affine weight when mixed-input normalization is disabled."""
+    return (
+        _CUTEDSL_DISABLED
+        and dtype == torch.float32
+        and weight_dtype in (torch.float16, torch.bfloat16)
+    )
+
+
 def cast_if_needed(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Cast tensor to dtype"""
     if tensor is None:

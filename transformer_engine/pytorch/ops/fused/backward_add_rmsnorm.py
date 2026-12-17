@@ -18,7 +18,7 @@ from transformer_engine.pytorch.ops.op import (
     FusibleOperation,
     OperationContext,
 )
-from ...utils import clear_tensor_data
+from ...utils import clear_tensor_data, needs_norm_input_cast
 from .._common import is_quantized_tensor, maybe_dequantize
 
 
@@ -63,9 +63,12 @@ class BackwardAddRMSNorm(FusedOperation):
             # Extra output is not consumed, so its gradient is zero
             add = torch.zeros_like(dy, dtype=w.dtype)
         else:
-            add = maybe_dequantize(
-                extra_grad.contiguous(), x.dtype if is_quantized_tensor(extra_grad) else None
-            ).view(x.size())
+            cast_add = is_quantized_tensor(extra_grad) or needs_norm_input_cast(
+                extra_grad.dtype, w.dtype
+            )
+            add = maybe_dequantize(extra_grad.contiguous(), x.dtype if cast_add else None).view(
+                x.size()
+            )
 
         # Compute RMSNorm backward pass
         dx, dw = tex.rmsnorm_bwd_add(

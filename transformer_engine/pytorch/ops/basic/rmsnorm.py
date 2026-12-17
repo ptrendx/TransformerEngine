@@ -23,6 +23,7 @@ from ...utils import (
     canonicalize_device,
     canonicalize_dtype,
     clear_tensor_data,
+    needs_norm_input_cast,
     devices_match,
 )
 from ..op import BasicOperation
@@ -240,7 +241,10 @@ class RMSNorm(BasicOperation):
     ):  # pylint: disable=unused-argument
         weight_dims = args.weight.size()
         inner_dim = math.prod(weight_dims)
-        x = maybe_dequantize(args.input_, args.dtype if is_quantized_tensor(args.input_) else None)
+        cast_input = is_quantized_tensor(args.input_) or needs_norm_input_cast(
+            args.input_.dtype, args.dtype
+        )
+        x = maybe_dequantize(args.input_, args.dtype if cast_input else None)
         w = maybe_dequantize(args.weight, args.dtype).view((inner_dim,))
         x_kernel = (
             x if len(weight_dims) == 1 else x.view((*x.shape[: -len(weight_dims)], inner_dim))
@@ -272,7 +276,7 @@ class RMSNorm(BasicOperation):
         if not args.requires_grad:
             return out, [()], ()
         saved_input = None
-        if is_quantized_tensor(x):
+        if is_quantized_tensor(x) or needs_norm_input_cast(x.dtype, args.dtype):
             saved_input = TensorSpec(shape=x.shape, dtype=args.dtype, device=x.device)
         rows = math.prod(x.shape[: len(x.shape) - len(args.weight.shape)])
         rstdevs = TensorSpec(shape=(rows,), dtype=torch.float32, device=x.device)

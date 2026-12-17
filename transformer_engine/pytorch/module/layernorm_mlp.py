@@ -42,6 +42,7 @@ from ..utils import (
     get_default_init_method,
     init_method_constant,
     cast_if_needed,
+    needs_norm_input_cast,
     check_gemm_dims,
     clear_tensor_data,
     needs_quantized_gemm,
@@ -526,6 +527,8 @@ def _layernorm_mlp_forward_impl(
     # Dequantize the normalization input when needed and cast parameters for AMP.
     if isinstance(inputmat, QuantizedTensorStorage):
         inputmat = inputmat.dequantize(dtype=activation_dtype)
+    elif needs_norm_input_cast(inputmat.dtype, args.norm_weight_dtype):
+        inputmat = inputmat.to(args.norm_weight_dtype)
     ln_weight_cast = cast_if_needed(ln_weight, args.norm_weight_dtype)
     if ln_bias is not None:
         ln_bias = cast_if_needed(ln_bias, args.norm_weight_dtype)
@@ -2070,7 +2073,9 @@ def _layernorm_mlp_forward_fake(
         if args.sequence_parallel
         else tuple(args.inp.shape[:-1])
     )
-    inputmat_aliases_inp = not args.inp.is_quantized
+    inputmat_aliases_inp = not args.inp.is_quantized and not needs_norm_input_cast(
+        args.inp.dtype, args.norm_weight_dtype
+    )
     ln_weight_aliases = args.ln_weight.dtype == args.norm_weight_dtype
 
     backwards_needs_fc1_input = args.fc1_weight_requires_grad and args.is_grad_enabled

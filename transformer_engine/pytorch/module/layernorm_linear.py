@@ -32,6 +32,7 @@ from .base import (
 from ..quantization import FP8GlobalStateManager, QuantizerRole
 from ..utils import (
     cast_if_needed,
+    needs_norm_input_cast,
     clear_tensor_data,
     divide,
     get_default_init_method,
@@ -366,6 +367,8 @@ def _layernorm_linear_forward_impl(
     nvtx_range_push(f"{nvtx_label}.norm_input_cast")
     if isinstance(inputmat, QuantizedTensorStorage):
         inputmat = inputmat.dequantize(dtype=activation_dtype)
+    elif needs_norm_input_cast(inputmat.dtype, args.norm_weight_dtype):
+        inputmat = inputmat.to(args.norm_weight_dtype)
     ln_weight_cast = cast_if_needed(ln_weight, args.norm_weight_dtype)
     if ln_bias is not None:
         ln_bias = cast_if_needed(ln_bias, args.norm_weight_dtype)
@@ -1483,7 +1486,9 @@ def _layernorm_linear_forward_fake(
 
     out_features, in_features = args.weight.shape
     inp_leading = args.inp.shape[0] if len(args.inp.shape) > 1 else 1
-    inputmat_aliases_inp = not args.inp.is_quantized
+    inputmat_aliases_inp = not args.inp.is_quantized and not needs_norm_input_cast(
+        args.inp.dtype, args.norm_weight_dtype
+    )
     ln_weight_aliases = args.ln_weight.dtype == args.norm_weight_dtype
 
     # Norm output quantizer usage -- mirrors the impl; the ln_out spec must be

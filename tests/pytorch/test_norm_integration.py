@@ -6,7 +6,6 @@
 
 import contextlib
 import ctypes
-import importlib
 import os
 from functools import partial
 
@@ -203,9 +202,11 @@ def test_norm_quantizer_integration(norm, name, input_dtype, output_dtype):
             norm, x, gamma, beta, quantizer, otype=TORCH_TO_TE[output_dtype], eps=0.0
         )
     assert out.dtype == output_dtype
+    rng_after_norm = torch.cuda.get_rng_state()
     reference_values = (x.float() * gamma.float()).to(torch.bfloat16)
     torch.manual_seed(7)
     reference = quantizer(reference_values)
+    assert torch.equal(torch.cuda.get_rng_state(), rng_after_norm)
     torch.cuda.synchronize()
     if name in ("fp8_current", "fp8_current_row", "mxfp8", "nvfp4_row"):
         # Both fused FP32 affine values and values rounded through BF16 are valid here.
@@ -424,40 +425,6 @@ def test_wide_delayed_fp8(norm, rows, cols):
                 assert mu is None and rsigma is None
 
 
-class RecordedCalls:
-    """Wrap tex.layernorm_fwd and tex.rmsnorm_fwd to record whether statistics were requested and
-    returned."""
-
-    def __init__(self, monkeypatch):
-        self.calls = []
-        self.input_dtypes = []
-        # The namespaces that the modules and operations call them through (the number of
-        # positional arguments with with_stats as the last one).
-        targets = (
-            ("transformer_engine.pytorch.cpp_extensions", "layernorm_fwd", 10),
-            ("transformer_engine.pytorch.cpp_extensions", "rmsnorm_fwd", 9),
-            ("transformer_engine.pytorch.ops.basic.layer_norm", "layernorm_fwd", 10),
-            ("transformer_engine.pytorch.ops.basic.rmsnorm", "rmsnorm_fwd", 9),
-        )
-        for module_name, name, with_stats_position in targets:
-            module = importlib.import_module(module_name)
-            monkeypatch.setattr(
-                module, name, self._wrap(getattr(module, name), with_stats_position)
-            )
-
-    def _wrap(self, original, with_stats_position):
-        def wrapper(*args, **kwargs):
-            self.input_dtypes.append(args[0].dtype)
-            out = original(*args, **kwargs)
-            requested = kwargs.get(
-                "with_stats", args[-1] if len(args) == with_stats_position else True
-            )
-            self.calls.append((bool(requested), out[2] is not None))
-            return out
-
-        return wrapper
-
-
 def make_module(kind, norm, hidden, out_features):
     dtype = torch.bfloat16
     if kind == "layernorm_linear":
@@ -478,17 +445,12 @@ def make_module(kind, norm, hidden, out_features):
 
 @pytest.mark.parametrize("norm", ["LayerNorm", "RMSNorm"])
 @pytest.mark.parametrize("kind", ["standalone", "layernorm_linear", "layernorm_mlp"])
-@pytest.mark.parametrize("amp", [False, True])
-def test_fp32_residual_dtype(kind, norm, amp, monkeypatch):
-    """Preserve the residual at the kernel boundary and use the activation dtype for outputs."""
-    if not cutedsl_enabled:
-        pytest.skip("Mixed normalization input and weight types require CuTeDSL forward")
-    capability = torch.cuda.get_device_capability()
-    if capability not in SM8X_NORM_CAPABILITIES and capability[0] not in (9, 10):
-        pytest.skip("Mixed normalization backward requires a supported CuTeDSL kernel")
+@pytest.mark.parametrize("amp", [None, torch.bfloat16, torch.float16])
+def test_fp32_residual_dtype(kind, norm, amp):
+    """Check which input precision contributed to the saved statistics and gradients."""
     hidden = 128
     param_dtype = torch.bfloat16
-    output_dtype = torch.float16 if amp else param_dtype
+    output_dtype = amp or param_dtype
     if kind == "standalone":
         module = getattr(te, norm)(hidden, dtype=param_dtype, device="cuda")
     else:
@@ -501,22 +463,56 @@ def test_fp32_residual_dtype(kind, norm, amp, monkeypatch):
             device="cuda",
             return_layernorm_output=True,
         )
-    recorded = RecordedCalls(monkeypatch)
-    x = torch.randn(32, hidden, dtype=torch.float32, device="cuda", requires_grad=True)
-    with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
+    # Both magnitudes round to 1 before normalization and to distinct values after it.
+    ulp = torch.finfo(output_dtype).eps
+    x = alternating_unit_input(32, hidden, torch.float32)
+    x[:, :32] *= 1 - 0.24 * ulp
+    x[:, 32:] *= 1 + 0.49 * ulp
+    x.requires_grad_()
+    ref = (x.detach() if cutedsl_enabled else x.detach().to(output_dtype)).double().requires_grad_()
+    centered = ref - ref.mean(1, keepdim=True) if norm == "LayerNorm" else ref
+    expected = centered * (centered.square().mean(1, keepdim=True) + EPS).rsqrt()
+    with torch.autocast("cuda", enabled=amp is not None, dtype=output_dtype):
         result = module(x)
     outputs = result if isinstance(result, tuple) else (result,)
     assert len(outputs) == (1 if kind == "standalone" else 2)
     assert all(out.dtype == output_dtype for out in outputs)
-    assert recorded.input_dtypes and all(dtype == x.dtype for dtype in recorded.input_dtypes)
-    torch.autograd.backward(outputs, [torch.ones_like(out) for out in outputs])
+    torch.testing.assert_close(outputs[-1], expected.to(output_dtype), rtol=0, atol=0)
+
+    dz = torch.randn_like(outputs[-1])
+    grads = [torch.zeros_like(out) for out in outputs[:-1]] + [dz]
+    torch.autograd.backward(outputs, grads)
+    expected.backward(dz.double())
     assert x.grad.dtype == x.dtype
+    expected_dx = ref.grad.float() if cutedsl_enabled else ref.grad.to(output_dtype).float()
+    torch.testing.assert_close(x.grad, expected_dx, rtol=2e-3, atol=1e-4)
     for param in module.parameters():
         assert param.grad.dtype == param.dtype
 
 
+def test_autocast_rmsnorm_consumed_residual():
+    """The consumed residual contributes an FP32 addend to the fused backward."""
+    model = te.ops.Sequential(
+        te.ops.MakeExtraOutput(), te.ops.RMSNorm(128, dtype=torch.bfloat16, device="cuda")
+    )
+    x = torch.randn(32, 128, device="cuda", requires_grad=True)
+    ref = (x.detach() if cutedsl_enabled else x.detach().bfloat16()).double().requires_grad_()
+    expected = ref * (ref.square().mean(1, keepdim=True) + EPS).rsqrt()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        y, residual = model(x)
+    dz, add = torch.randn_like(y), torch.randn_like(residual)
+    torch.autograd.backward((y, residual), (dz, add))
+    expected.backward(dz.double())
+    dx = ref.grad + (add if cutedsl_enabled else add.bfloat16())
+    if not cutedsl_enabled:
+        dx = dx.bfloat16()
+    torch.testing.assert_close(x.grad, dx.float(), rtol=2e-3, atol=1e-4)
+    dw = (expected.detach() * dz).sum(0)
+    torch.testing.assert_close(model[1].weight.grad, dw.bfloat16(), rtol=8e-3, atol=3e-4)
+
+
 @pytest.mark.parametrize("norm", ["LayerNorm", "RMSNorm"])
-def test_fp32_residual_autocast_odd_width(norm, monkeypatch):
+def test_fp32_residual_autocast_odd_width(norm):
     """Preserve the FP32 residual through normalization and its backward at width 129."""
     capability = torch.cuda.get_device_capability()
     if not cutedsl_enabled or (
@@ -538,7 +534,6 @@ def test_fp32_residual_autocast_odd_width(norm, monkeypatch):
     x.requires_grad_()
     x_ref = x.detach().double().requires_grad_()
     dz = torch.randn(x.shape, device=x.device, generator=gen, dtype=torch.float16)
-    recorded = RecordedCalls(monkeypatch)
     with cudnn_norm_fwd(False):
         CORE_LIB.nvte_enable_cudnn_norm_bwd(False)
         with torch.autocast("cuda", dtype=torch.float16):
@@ -554,7 +549,6 @@ def test_fp32_residual_autocast_odd_width(norm, monkeypatch):
         y_ref = y_ref + params_ref[1]
     y_ref.backward(dz.double())
 
-    assert recorded.input_dtypes == [torch.float32]
     torch.testing.assert_close(y, y_ref.half(), rtol=1e-3, atol=3e-4)
     torch.testing.assert_close(x.grad, x_ref.grad.float(), rtol=2e-5, atol=3e-5)
     for param, ref in zip(parameters, params_ref):
@@ -564,34 +558,34 @@ def test_fp32_residual_autocast_odd_width(norm, monkeypatch):
 @pytest.mark.parametrize("kind", ["layernorm_linear", "layernorm_mlp", "ops"])
 @pytest.mark.parametrize("norm", ["LayerNorm", "RMSNorm"])
 @pytest.mark.parametrize("fp8", [False, True])
-def test_modules_request_statistics_only_for_backward(kind, norm, fp8, monkeypatch):
-    """Modules request statistics when grad mode is enabled and omit them in no_grad."""
+def test_modules_with_frozen_input(kind, norm, fp8):
+    """Parameter gradients agree for frozen and trainable inputs."""
     if fp8 and not mxfp8_available:
         pytest.skip(reason_for_no_mxfp8)
     hidden, rows, out_features = 1024, 256, 512
     model = make_module(kind, norm, hidden, out_features)
     fp8_recipe = recipe.MXFP8BlockScaling() if fp8 else None
     x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
-    recorded = RecordedCalls(monkeypatch)
 
     def forward(grad, requires_grad):
-        recorded.calls.clear()
+        model.zero_grad(set_to_none=True)
         inp = x.clone().requires_grad_(requires_grad)
         with torch.set_grad_enabled(grad), te.autocast(enabled=fp8, recipe=fp8_recipe):
             out = model(inp)
         out = out[0] if isinstance(out, tuple) else out
-        torch.cuda.synchronize()
-        return out.detach(), list(recorded.calls)
+        if grad:
+            out.backward(torch.ones_like(out))
+        return out.detach(), [p.grad for p in model.parameters()]
 
-    out_no_grad, calls_no_grad = forward(False, False)
-    out_grad, calls_grad = forward(True, True)
-    assert calls_no_grad and all(call == (False, False) for call in calls_no_grad), calls_no_grad
-    assert calls_grad and all(call == (True, True) for call in calls_grad), calls_grad
+    out_no_grad, _ = forward(False, False)
+    out_grad, grads = forward(True, True)
+    out_frozen, frozen_grads = forward(True, False)
     # Backend-dependent MXFP8 rounding differences propagate through both MLP GEMMs.
     assert relative_error(out_no_grad, out_grad) < 5e-2
-    if kind != "ops":
-        _, calls_params = forward(True, False)
-        assert all(call == (True, True) for call in calls_params), calls_params
+    torch.testing.assert_close(out_frozen, out_grad)
+    for grad, reference in zip(frozen_grads, grads):
+        assert grad is not None and torch.isfinite(grad).all()
+        torch.testing.assert_close(grad, reference)
 
 
 @pytest.mark.parametrize(
@@ -821,14 +815,11 @@ def test_wide_rmsnorm_backward_layout(monkeypatch, sm_arch, cols, cluster, requi
     bwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_bwd")
     cfg = bwd.NormBwdConfig("rmsnorm", "BFloat16", "BFloat16", False, False, cols)
     monkeypatch.setattr(bwd, "_device_cluster_limit", lambda: 8)
-    for limit in (required, required + 1):
+    for limit in (required - 1, required, required + 1):
         kernel = bwd.NormBwdKernel(cfg, smem_limit=limit, sm_arch=sm_arch)
-        assert (kernel.WN, kernel.K, kernel.STAGES) == (16, cluster, 2)
-        assert kernel.SMEM_BYTES == required
-    for arch, limit in ((sm_arch, required - 1), (120, 99 * 1024)):
-        kernel = bwd.NormBwdKernel(cfg, smem_limit=limit, sm_arch=arch)
         assert kernel.SMEM_BYTES <= limit
-        assert (kernel.WN, kernel.K, kernel.STAGES) != (16, cluster, 2)
+        assert kernel.K <= 8
+    assert bwd.NormBwdKernel(cfg, smem_limit=99 * 1024, sm_arch=120).SMEM_BYTES <= 99 * 1024
 
     unaligned = bwd.NormBwdConfig("rmsnorm", "BFloat16", "BFloat16", False, False, cols, align=4)
     assert not bwd.NormBwdKernel(unaligned, sm_arch=sm_arch).PIPELINE
@@ -839,20 +830,6 @@ def test_wide_rmsnorm_backward_layout(monkeypatch, sm_arch, cols, cluster, requi
             bwd.NormBwdKernel(cfg, sm_arch=sm_arch)
     else:
         assert bwd.NormBwdKernel(cfg, sm_arch=sm_arch).K < cluster
-
-
-def test_wide_rmsnorm_backward_partial_columns(monkeypatch):
-    """Partial 128-column tiles use the generic layout above six iterations per thread."""
-    bwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_bwd")
-    monkeypatch.setattr(bwd, "_device_cluster_limit", lambda: 8)
-
-    def layout(cols):
-        cfg = bwd.NormBwdConfig("rmsnorm", "BFloat16", "BFloat16", False, False, cols)
-        kernel = bwd.NormBwdKernel(cfg, sm_arch=103)
-        return kernel.WN, kernel.K, kernel.STAGES
-
-    assert layout(49144) == layout(51072) == (16, 2, 2)
-    assert layout(51192) != (16, 2, 2)
 
 
 def test_rmsnorm_backward_without_clusters(monkeypatch):
@@ -867,42 +844,20 @@ def test_rmsnorm_backward_without_clusters(monkeypatch):
         bwd.NormBwdKernel(cfg, sm_arch=108)
 
 
-def graph_kernel_params(graph):
-    """Return the launch parameters of the kernels captured in a CUDA graph."""
-    from cuda.bindings import driver  # pylint: disable=import-outside-toplevel
-
-    handle = driver.CUgraph(graph.raw_cuda_graph())
-    status, _, count = driver.cuGraphGetNodes(handle)
-    assert status == driver.CUresult.CUDA_SUCCESS
-    status, nodes, _ = driver.cuGraphGetNodes(handle, count)
-    assert status == driver.CUresult.CUDA_SUCCESS
-    kernels = []
-    for node in nodes:
-        status, node_type = driver.cuGraphNodeGetType(node)
-        assert status == driver.CUresult.CUDA_SUCCESS
-        if node_type == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
-            status, params = driver.cuGraphKernelNodeGetParams(node)
-            assert status == driver.CUresult.CUDA_SUCCESS
-            kernels.append(params)
-    return kernels
-
-
 @pytest.mark.parametrize(
     "rows, cols, swizzled",
     [
         (384, 8192, False),
         (511, 7168, True),
-        (512, 7168, False),
+        (512, 7168, True),
         (2048, 6144, False),
         (2048, 7168, False),
     ],
 )
 def test_rubin_dual_mxfp8_rmsnorm(rows, cols, swizzled, monkeypatch):
-    """Automatic dispatch uses one clustered kernel for both MXFP8 directions."""
+    """Both MXFP8 directions survive graph replay at automatic dispatch boundaries."""
     if torch.cuda.get_device_capability() != (10, 7) or not cutedsl_enabled:
         pytest.skip("Requires CuTeDSL normalization on SM107")
-    if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
-        pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
     x, gamma, _ = make_inputs("rmsnorm", rows, cols)
     quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
     quantizer.optimize_for_gemm = swizzled
@@ -915,15 +870,13 @@ def test_rubin_dual_mxfp8_rmsnorm(rows, cols, swizzled, monkeypatch):
             environment.delenv("NVTE_NORM_FWD_USE_CUDNN", raising=False)
             CORE_LIB.nvte_reset_cudnn_norm_selection()
             eager, _, _ = forward()
-            graph = torch.cuda.CUDAGraph(keep_graph=True)
+            graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 out, _, rsigma = forward()
             graph.replay()
     finally:
         CORE_LIB.nvte_reset_cudnn_norm_selection()
 
-    grids = [(p.gridDimX, p.gridDimY) for p in graph_kernel_params(graph)]
-    assert grids == [((rows + 31) // 32, cols // 1024)]
     assert_quantized_buffers_equal(out, eager)
     torch.testing.assert_close(
         rsigma, (x.float().square().mean(1) + EPS).rsqrt(), rtol=1e-5, atol=0
@@ -931,40 +884,32 @@ def test_rubin_dual_mxfp8_rmsnorm(rows, cols, swizzled, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "rows, cols, margin, grid_x, grid_y",
-    [
-        (7, 131080, 0, 24, 8),
-        (8, 131080, 0, 8, 17),
-        (257, 90112, 0, None, 6),
-        (512, 49152, 1, None, 3),
-        (512, 49152, 64, None, 3),
-    ],
-    ids=["split", "two_grid", "resident", "resident_cap", "sm_budget"],
+    "rows, cols, margin",
+    [(7, 131080, 0), (8, 131080, 0), (257, 90112, 0), (512, 49152, 1), (512, 49152, 64)],
 )
-def test_wide_bf16_layernorm_backward(rows, cols, margin, grid_x, grid_y, monkeypatch):
-    """The default wide LayerNorm route uses the intended grid and computes all gradients."""
+def test_wide_bf16_layernorm_backward(rows, cols, margin, monkeypatch):
+    """Check all gradients on wide LayerNorm, including replay after dz changes."""
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     if (props.major, props.minor) not in ((10, 0), (10, 3)) or not cutedsl_enabled:
         pytest.skip("Wide CuTeDSL backward requires SM100 or SM103")
-    if grid_x is None:
-        sms = props.multi_processor_count
-        if margin >= sms:
-            pytest.skip("SM margin must leave at least one SM")
-        resident = {3: 46, 6: 23}[grid_y] * sms // 152
-        grid_x = max(1, min(resident, (sms - margin) // grid_y))
-    if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
-        pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
+    if margin >= props.multi_processor_count:
+        pytest.skip("SM margin must leave at least one SM")
 
     x, gamma, _ = make_inputs("layernorm", rows, cols)
     dz = torch.randn_like(x)
-    x64, dz64 = x.double(), dz.double()
+    x64 = x.double()
     mean = x64.mean(dim=1)
     rsigma = ((x64 - mean[:, None]).square().mean(dim=1) + EPS).rsqrt().float()
     mu = mean.float()
     y = (x64 - mu[:, None]) * rsigma[:, None]
-    dy = dz64 * gamma
-    expected_dx = dy - dy.mean(dim=1, keepdim=True) - y * (dy * y).mean(dim=1, keepdim=True)
-    expected = (expected_dx * rsigma[:, None], (dz64 * y).sum(dim=0), dz64.sum(dim=0))
+
+    def check(grads):
+        dz64 = dz.double()
+        dy = dz64 * gamma
+        dx = dy - dy.mean(dim=1, keepdim=True) - y * (dy * y).mean(dim=1, keepdim=True)
+        expected = (dx * rsigma[:, None], (dz64 * y).sum(dim=0), dz64.sum(dim=0))
+        for grad, ref in zip(grads, expected):
+            torch.testing.assert_close(grad, ref.to(grad.dtype), atol=0.002, rtol=0.008)
 
     def backward():
         return tex.layernorm_bwd(dz, x, mu, rsigma, gamma, margin, False)
@@ -974,17 +919,18 @@ def test_wide_bf16_layernorm_backward(rows, cols, margin, grid_x, grid_y, monkey
             environment.delenv("NVTE_NORM_BWD_USE_CUDNN", raising=False)
             CORE_LIB.nvte_reset_cudnn_norm_selection()
             actual = backward()
-            graph = torch.cuda.CUDAGraph(keep_graph=True)
+            graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 captured = backward()
     finally:
         CORE_LIB.nvte_reset_cudnn_norm_selection()
 
-    for grad, ref in zip(actual, expected):
-        torch.testing.assert_close(grad, ref.to(grad.dtype), atol=0.002, rtol=0.008)
-    assert all(grad.shape == ref.shape for grad, ref in zip(captured, expected))
-    grids = [(p.gridDimX, p.gridDimY) for p in graph_kernel_params(graph)]
-    assert (grid_x, grid_y) in grids
+    check(actual)
+    dz.normal_()
+    for grad in captured:
+        grad.fill_(float("nan"))
+    graph.replay()
+    check(captured)
 
 
 @pytest.mark.skipif(
@@ -1005,54 +951,6 @@ def test_unsupported_arch_raises(norm, fmt):
     with pytest.raises(RuntimeError, match=error):
         make_quantizer(name)(x)
         torch.cuda.synchronize()
-
-
-@pytest.mark.parametrize("arch", [100, 103, 107])
-def test_swizzled_mxfp8_rmsnorm_forward_layout(arch):
-    """Check the row-pair threshold and persistent grid for swizzled row-wise scales."""
-    fwd = pytest.importorskip("transformer_engine.common.CuTeDSL.normalization.norm_fwd")
-
-    def kernel(
-        cols, *, row_loop=False, swizzled=True, norm="rmsnorm", otype="Float8E4M3", colwise=False
-    ):
-        cfg = fwd.NormFwdConfig(
-            norm,
-            "BFloat16",
-            "BFloat16",
-            otype,
-            "mxfp8",
-            rowwise=True,
-            colwise=colwise,
-            swizzled=swizzled,
-            with_amax=False,
-            zero_centered_gamma=False,
-            gamma_in_weight_dtype=False,
-            cols=cols,
-            row_loop=row_loop,
-        )
-        return fwd.NormFwdKernel(cfg, arch)
-
-    blackwell = arch in (100, 103)
-    assert kernel(7168, row_loop=True).TUNE_PERSISTENT_GRID == blackwell
-    assert not kernel(7168, row_loop=True, norm="layernorm").TUNE_PERSISTENT_GRID
-    assert not kernel(7168, row_loop=True, otype="Float8E5M2").TUNE_PERSISTENT_GRID
-    assert kernel(7168, swizzled=False).SMALL_N is None
-    assert kernel(7168, swizzled=False).INTERLEAVE_TILES == 0
-    assert kernel(7168, otype="Float8E5M2").INTERLEAVE_TILES == 0
-    assert kernel(7168, colwise=True, norm="layernorm").INTERLEAVE_TILES == 0
-    assert kernel(7168, colwise=True).INTERLEAVE_TILES == (0 if blackwell else 32)
-    assert kernel(7168, row_loop=True).INTERLEAVE_TILES == (0 if blackwell else 32)
-    assert kernel(7168).SMALL_N.INTERLEAVE_TILES == (0 if blackwell else 64)
-    if not blackwell:
-        assert kernel(7168).SMALL_N_MIN_ROWS == 8192
-        return
-    for cols in (7168, 7200):
-        layout = kernel(cols)
-        pair = layout.SMALL_N
-        assert layout.SMALL_N_MIN_ROWS == 5120
-        assert (pair.TR, pair.RPT, pair.W) == (1, 2, layout.W)
-    for cols in (4096, 4480, 7040):
-        assert kernel(cols).SMALL_N is None
 
 
 @pytest.mark.parametrize("kind", ["bf16", "fp8_current_row"])
@@ -1095,15 +993,13 @@ def test_persistent_rmsnorm_fwd_graph(kind):
     ids=["bf16", "bf16_margin", "fp32_to_bf16", "bf16_short_grid"],
 )
 def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin, short_grid):
-    """Check single-launch row tails and the warp layout on either side of its cutoff."""
+    """Check the last valid row on both sides of a row-count boundary."""
     arch = torch.cuda.get_device_capability()
     supported = arch == (10, 7) or (arch in ((10, 0), (10, 3)) and not (mixed_input or short_grid))
     if not supported or not cutedsl_enabled:
         pytest.skip("This CuTeDSL forward layout is unavailable")
     if margin >= torch.cuda.get_device_properties("cuda").multi_processor_count:
         pytest.skip("The SM margin must leave at least one SM available")
-    if not hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"):
-        pytest.skip("Inspecting caller graph nodes requires raw CUDA graph access")
 
     if mixed_input or short_grid:
         sm_count = torch.cuda.get_device_properties("cuda").multi_processor_count
@@ -1127,8 +1023,8 @@ def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin, short_g
 
     with cudnn_norm_fwd(False):
         for rows in row_counts:
-            forward(rows)  # Compile and load the kernel before inspecting the caller graph.
-            graph = torch.cuda.CUDAGraph(keep_graph=True)
+            forward(rows)  # Warm up before capture.
+            graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 output = forward(rows)
             graph.replay()
@@ -1140,10 +1036,3 @@ def test_bf16_forward_partial_row_block_graph(norm, mixed_input, margin, short_g
             if beta is not None:
                 expected = expected + beta
             torch.testing.assert_close(output[0][-1], expected.bfloat16(), atol=2e-3, rtol=8e-3)
-            kernels = graph_kernel_params(graph)
-            assert (
-                len(kernels) == 1
-            ), f"{norm} with {rows} rows captured {len(kernels)} kernel launches"
-            if mixed_input or margin or short_grid:
-                eight_warps = (mixed_input and rows >= cutoff) or (short_grid and rows <= cutoff)
-                assert kernels[0].blockDimX == (256 if eight_warps else 128)

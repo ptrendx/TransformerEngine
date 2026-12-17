@@ -62,6 +62,11 @@ python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_te
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_nvfp4.xml $TE_PATH/tests/pytorch/nvfp4 || test_fail "test_nvfp4"
 python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_mxfp8.xml $TE_PATH/tests/pytorch/mxfp8 || test_fail "test_mxfp8"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_norm_integration.xml $TE_PATH/tests/pytorch/test_norm_integration.py || test_fail "test_norm_integration.py"
+NVTE_ENABLE_CUTEDSL_BACKEND=0 NVTE_NORM_FWD_USE_CUDNN=0 NVTE_NORM_BWD_USE_CUDNN=0 \
+    python3 -m pytest --tb=auto --junitxml="$XML_LOG_DIR/pytest_norm_cuda_fallback.xml" \
+    "$TE_PATH/tests/pytorch/test_norm_integration.py" "$TE_PATH/tests/pytorch/test_torch_compile.py" \
+    -k "fp32_residual_dtype or autocast_rmsnorm_consumed_residual or te_ops_normalization_autocast_compile" \
+    || test_fail "normalization CUDA fallback"
 python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_mxfp4.xml $TE_PATH/tests/pytorch/mxfp4 || test_fail "test_mxfp4"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_strided_batched_gemm.xml $TE_PATH/tests/pytorch/test_strided_batched_gemm.py || test_fail "test_strided_batched_gemm.py"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_batched_linear.xml $TE_PATH/tests/pytorch/test_batched_linear.py || test_fail "test_batched_linear.py"
