@@ -84,7 +84,7 @@ void norm_fwd_dispatch(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma
 
 // LayerNorm (mu and dbeta given) or RMSNorm (mu and dbeta null; add given for the stage
 // BackwardAdd) backward through the first route of norm_bwd_routes that runs, or its workspace
-// query (empty workspace), which serves the CuTeDSL kernels and the route after them.
+// query (empty workspace). With unknown alignment the query also covers fallback routes.
 void norm_bwd_dispatch(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, const Tensor &dz,
                        const Tensor &x, const Tensor *add, const Tensor *mu, const Tensor &rsigma,
                        const Tensor &gamma, Tensor *dx, Tensor *dgamma, Tensor *dbeta,

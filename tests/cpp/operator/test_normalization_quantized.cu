@@ -1032,6 +1032,45 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, NormFP8TestSuite, ::testing::ValuesIn(mak
                                   (c.amax_above_output ? "Xamax_above_output" : "");
                          });
 
+NormInputs unit_bf16_layernorm_inputs(size_t rows, size_t cols) {
+  NormInputs inputs(NormType::LayerNorm, rows, cols, DType::kBFloat16);
+  auto *x = inputs.input.rowwise_cpu_dptr<bf16>();
+  for (size_t i = 0; i < rows * cols; ++i) x[i] = bf16(i % 2 ? -1.f : 1.f);
+  std::fill_n(inputs.gamma.rowwise_cpu_dptr<bf16>(), cols, bf16(1.f));
+  std::fill_n(inputs.beta.rowwise_cpu_dptr<bf16>(), cols, bf16(0.f));
+  inputs.input.from_cpu();
+  inputs.gamma.from_cpu();
+  inputs.beta.from_cpu();
+  return inputs;
+}
+
+TEST(NormMxFP8Test, ForcedCudnnLayerNorm) {
+  if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    GTEST_SKIP() << "MXFP8 needs Blackwell";
+  }
+  constexpr size_t rows = 768, cols = 2304;
+  constexpr auto norm = NormType::LayerNorm;
+  constexpr auto dtype = DType::kBFloat16;
+  const CudnnNormSelection forced(CudnnUse::kForced);
+  // With unit variance and identity affine parameters, casting x gives the exact payload
+  // and block scales in both orientations, independently of the normalization engine.
+  auto [input, gamma, beta] = unit_bf16_layernorm_inputs(rows, cols);
+  for (bool training : {false, true}) {
+    SCOPED_TRACE(training);
+    const QuantCase c{norm, dtype, Format::kMXFP8, DType::kFloat8E4M3, rows, cols, training, false,
+                      !training, CudnnUse::kForced};
+    Output o{"compact", false, make_output("z", c), NormStats(norm, rows, training)};
+    run_norm_fwd(norm, input, gamma, beta, 0.f, o.z, o.stats.mu, o.stats.rsigma, sm_count(), false);
+    check_stats<bf16>(norm, input, o.stats.mu, o.stats.rsigma, training, 0.f);
+    auto ref = make_output("ref", c);
+    quantize_reference(input, ref, c.format);
+    ASSERT_NO_FATAL_FAILURE(expect_no_cuda_error());
+    o.z.to_cpu();
+    ref.to_cpu();
+    Mxfp8Format::check_vs_cast<fp8e4m3>(c, o, ref);
+  }
+}
+
 class MxNormTestSuite
     : public ::testing::TestWithParam<
           std::tuple<NormType, transformer_engine::DType, transformer_engine::DType,
@@ -1040,9 +1079,6 @@ class MxNormTestSuite
 TEST_P(MxNormTestSuite, TestMxNorm) {
   const auto &[norm_type, input_type, output_type, size, zero_centered_gamma, is_training,
                zero_centered_gamma_in_weight_dtype, use_cudnn, empty_stats] = GetParam();
-  if (norm_type == NormType::LayerNorm && use_cudnn) {
-    GTEST_SKIP() << "LayerNorm with MXFP8 output always uses cuDNN";
-  }
 
   run_case({norm_type, input_type, Format::kMXFP8, output_type, size.first, size.second,
             is_training, zero_centered_gamma, empty_stats,
@@ -1184,6 +1220,142 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, NormNVFP4TestSuite, ::testing::ValuesIn(m
                          });
 
 #endif  // FP4_TYPE_SUPPORTED
+
+TEST(NormFP8Test, RejectInvalidScalarMetadata) {
+  const std::vector<size_t> shape{32, 128}, one{1}, two{2};
+  constexpr auto f32 = DType::kFloat32;
+  TensorWrapper x(nullptr, shape, f32), gamma(nullptr, std::vector<size_t>{128}, f32);
+  TensorWrapper z(nullptr, shape, DType::kFloat8E4M3), stats;
+  const auto query = [&]() {
+    TensorWrapper workspace;
+    nvte_rmsnorm_fwd_v2(x.data(), gamma.data(), 0.f, z.data(), stats.data(), workspace.data(),
+                         sm_count(), false, nullptr, nullptr);
+  };
+  z.set_rowwise_scale_inv(nullptr, f32, one);
+  EXPECT_THROW(query(), std::runtime_error);  // No scale or amax.
+  z.set_scale(nullptr, f32, two);
+  EXPECT_THROW(query(), std::runtime_error);
+  z.set_scale(nullptr, DType::kBFloat16, one);
+  EXPECT_THROW(query(), std::runtime_error);
+  z.set_scale(nullptr, f32, one);
+  z.set_amax(nullptr, f32, two);
+  EXPECT_THROW(query(), std::runtime_error);
+  z.set_amax(nullptr, f32, one);
+  z.set_rowwise_scale_inv(nullptr, DType::kFloat8E8M0, one);
+  EXPECT_THROW(query(), std::runtime_error);
+  z.set_rowwise_scale_inv(nullptr, f32, two);
+  EXPECT_THROW(query(), std::runtime_error);
+}
+
+TEST(NormFP8Test, SharedTransposeScale) {
+  if (getDeviceComputeCapability() < hopperComputeCapability) GTEST_SKIP() << "FP8 needs Hopper";
+  constexpr size_t rows = 32, cols = 128;
+  constexpr auto f32 = DType::kFloat32;
+  constexpr auto fp8 = DType::kFloat8E4M3;
+  const CudnnNormSelection disabled(CudnnUse::kDisabled);
+  const std::vector<size_t> shape{rows, cols}, transpose{cols, rows}, one{1};
+  auto inputs = make_unit_norm_input(rows, cols, 1.f, 0.5f);
+  NormStats stats(NormType::LayerNorm, rows);
+  Tensor other("other", one, f32), noop("noop", one, f32);
+  *other.rowwise_cpu_dptr<float>() = -2.f;
+  other.from_cpu();
+  *noop.rowwise_cpu_dptr<float>() = 0.f;
+  noop.from_cpu();
+  for (const bool current : {false, true}) {
+    for (const bool staged : {false, true}) {
+      SCOPED_TRACE(current);
+      SCOPED_TRACE(staged);
+      auto output = make_quantized_output("output", rows, cols, fp8,
+                                          current ? Format::kFP8Current : Format::kFP8Delayed, true);
+      output.set_scale_inv(-1.f);
+      if (!current) output.set_scale(2.f);
+      QuantizationConfigWrapper config;
+      if (staged) config.set_noop_tensor(noop.data());
+      TensorWrapper z(output.rowwise_dptr(), shape, fp8);
+      auto *inverse = nvte_tensor_scale_inv(output.data());
+      z.set_amax(nvte_tensor_amax(output.data()), f32, one);
+      z.set_scale(current ? nullptr : nvte_tensor_scale(output.data()), f32, one);
+      z.set_rowwise_scale_inv(inverse, f32, std::vector<size_t>{1, 1});
+      z.set_columnwise_data(output.columnwise_dptr(), fp8, transpose);
+      const auto run = [&](NVTETensor workspace) {
+        nvte_layernorm_fwd_v2(std::get<0>(inputs).data(), std::get<1>(inputs).data(),
+                              std::get<2>(inputs).data(), 0.f, z.data(), stats.mu.data(),
+                              stats.rsigma.data(), workspace, sm_count(), false, config, nullptr);
+      };
+      Tensor workspace;
+      z.set_columnwise_scale_inv(other.rowwise_dptr(), f32, one);
+      EXPECT_THROW(run(workspace.data()), std::runtime_error);
+      z.set_columnwise_scale_inv(inverse, f32, one);
+      run(workspace.data());
+      workspace = Tensor("workspace", workspace.rowwise_shape(), workspace.dtype());
+      z.set_columnwise_scale_inv(other.rowwise_dptr(), f32, one);
+      EXPECT_THROW(run(workspace.data()), std::runtime_error);
+      EXPECT_EQ(output.rowwise_scale_inv(), -1.f);
+      other.to_cpu();
+      EXPECT_EQ(*other.rowwise_cpu_dptr<float>(), -2.f);
+      z.set_columnwise_scale_inv(inverse, f32, one);
+      z.set_rowwise_scale_inv(nullptr, f32, one);
+      EXPECT_THROW(run(workspace.data()), std::runtime_error);
+      z.set_rowwise_scale_inv(inverse, f32, std::vector<size_t>{1, 1});
+      z.set_amax(nullptr, f32, one);
+      EXPECT_THROW(run(workspace.data()), std::runtime_error);
+      z.set_amax(nvte_tensor_amax(output.data()), f32, one);
+      z.set_columnwise_data(nullptr, fp8, transpose);
+      EXPECT_THROW(run(workspace.data()), std::runtime_error);
+      z.set_columnwise_data(output.columnwise_dptr(), fp8, transpose);
+      run(workspace.data());
+      output.to_cpu();
+      const float scale = current ? 448.f : 2.f;
+      EXPECT_FLOAT_EQ(output.rowwise_scale_inv(), 1.f / scale);
+      std::vector<float> expected(cols, 0.f);
+      expected[0] = scale;
+      expected[1] = -0.5f * scale;
+      check_fp8_rows<fp8e4m3>(output, expected, rows);
+    }
+  }
+}
+
+TEST(NormFP8Test, ForwardMetadataQueryWithUnalignedInput) {
+  if (getDeviceComputeCapability() < hopperComputeCapability) GTEST_SKIP() << "FP8 needs Hopper";
+  constexpr size_t rows = 32, cols = 128;
+  constexpr auto norm = NormType::LayerNorm;
+  constexpr auto dtype = DType::kBFloat16;
+  const CudnnNormSelection disabled(CudnnUse::kDisabled);
+  const std::vector<size_t> shape{rows, cols};
+  auto inputs = unit_bf16_layernorm_inputs(rows, cols);
+  auto *x = inputs.input.rowwise_cpu_dptr<bf16>();
+  auto storage = cuda_alloc<bf16>((rows * cols + 1) * sizeof(bf16));
+  auto *offset = storage.get() + 1;
+  ASSERT_EQ(cudaMemcpy(offset, x, rows * cols * sizeof(bf16), cudaMemcpyHostToDevice), cudaSuccess);
+  TensorWrapper metadata(nullptr, shape, dtype), unaligned(offset, shape, dtype);
+  std::vector<float> expected(cols);
+  for (size_t i = 0; i < cols; ++i) expected[i] = i % 2 ? -448.f : 448.f;
+  for (const bool training : {true, false}) {
+    SCOPED_TRACE(training);
+    NormStats stats(norm, rows, training);
+    auto output = make_quantized_output("output", rows, cols, DType::kFloat8E4M3,
+                                        Format::kFP8Current, true);
+    const auto run = [&](NVTETensor in, NVTETensor workspace) {
+      nvte_layernorm_fwd_v2(in, inputs.gamma.data(), inputs.beta.data(), 0.f, output.data(),
+                            stats.mu.data(), stats.rsigma.data(), workspace, sm_count(), false,
+                            nullptr, nullptr);
+    };
+    Tensor workspace;
+    run(metadata.data(), workspace.data());
+    ASSERT_GE(workspace.rowwise_shape().data[0], rows * cols * sizeof(bf16));
+    workspace = Tensor("workspace", workspace.rowwise_shape(), workspace.dtype());
+    if (strict_cutedsl_diagnostics()) {
+      // Strict mode rejects the fallback from the fused kernel before the separate cast.
+      EXPECT_THROW(run(unaligned.data(), workspace.data()), std::runtime_error);
+      continue;
+    }
+    run(unaligned.data(), workspace.data());
+    check_stats<bf16>(norm, inputs.input, stats.mu, stats.rsigma, training, 0.f);
+    output.to_cpu();
+    EXPECT_FLOAT_EQ(output.rowwise_scale_inv(), 1.f / 448.f);
+    check_fp8_rows<fp8e4m3>(output, expected, rows);
+  }
+}
 
 TEST(NormFP8Test, RejectColumnwiseOnlyOutputAtWorkspaceQuery) {
   const std::vector<size_t> shape{16, 128};

@@ -15,6 +15,7 @@
 #include <iostream>
 #include <numeric>
 
+#include "../util/rtc.h"
 #include "transformer_engine/normalization.h"
 #include "transformer_engine/transformer_engine.h"
 
@@ -424,15 +425,22 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(
 }
 
 void CudnnNormalizationPlan::_build() {
-  NVTE_CHECK(_graph.validate().is_good());
-  NVTE_CHECK(_graph.build_operation_graph(_handle).is_good());
-  NVTE_CHECK(_graph
-                 .create_execution_plans(
-                     {cudnn_frontend::HeurMode_t::A, cudnn_frontend::HeurMode_t::FALLBACK})
-                 .is_good());
-  NVTE_CHECK(_graph.check_support(_handle).is_good());
-  NVTE_CHECK(
-      _graph.build_plans(_handle, cudnn_frontend::BuildPlanPolicy_t::HEURISTICS_CHOICE).is_good());
+  const auto check = [](const char* phase, fe::error_t status) {
+    if (status.is_good()) return;
+    const auto message =
+        concat_strings("cuDNN ", phase, " failed (status ", static_cast<int>(status.get_code()),
+                       "): ", status.get_message());
+    if (status.get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED) {
+      throw UnsupportedCudnnPlan(message);
+    }
+    throw std::runtime_error(message);
+  };
+  check("validate", _graph.validate());
+  check("build_operation_graph", _graph.build_operation_graph(_handle));
+  check("create_execution_plans",
+        _graph.create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK}));
+  check("check_support", _graph.check_support(_handle));
+  check("build_plans", _graph.build_plans(_handle, fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
 }
 
 Shape CudnnNormalizationPlan::getWorkspaceShape() const {
@@ -513,10 +521,10 @@ void CudnnNormalizationPlan::execute(void* x_dptr, void* gamma_dptr, void* mean_
 }
 
 NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
-    NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType, NVTE_Norm_Stage NormStage, DType wtype,
-    DType itype, DType otype, const size_t batch_size, const size_t hidden_size,
-    const size_t sm_count, const bool zero_centered_gamma, const bool is_aligned,
-    const NVTEScalingMode mode, const bool stats, const bool columnwise,
+    std::exception_ptr& cudnn_failure, NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType,
+    NVTE_Norm_Stage NormStage, DType wtype, DType itype, DType otype, const size_t batch_size,
+    const size_t hidden_size, const size_t sm_count, const bool zero_centered_gamma,
+    const bool is_aligned, const NVTEScalingMode mode, const bool stats, const bool columnwise,
     const bool gamma_in_weight_dtype) {
   const DType ctype = DType::kFloat32;
   bool is_tuned = is_aligned && (batch_size % 4 == 0);
@@ -526,33 +534,44 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
 
   // Both backends configure their launch for a specific device and available SM count.
   auto& normalizationPlanMap = normalizationPlanMaps[{cuda::current_device(), sm_count}];
-  auto it = normalizationPlanMap.find(key);
-  if (it != normalizationPlanMap.end()) {
-    return it->second.get();
-  }
+  auto& entry = normalizationPlanMap[key];
+  if (entry.plan) return entry.plan.get();
 
-  std::unique_ptr<NormalizationPlanBase> plan;
   if (NormBackend == NVTE_Norm_Backend::Cudnn) {
-    // A configuration for which cuDNN builds no graph (unsupported types or shapes) gets a null
-    // plan, so that the caller falls back to another backend.
     try {
-      plan = std::make_unique<CudnnNormalizationPlan>(NormType, NormStage, wtype, itype, otype,
-                                                      ctype, batch_size, hidden_size, sm_count,
-                                                      zero_centered_gamma, mode, stats, columnwise);
-    } catch (const std::exception&) {
-      plan.reset();
+      return entry.get_or_build(
+          [&]() {
+            return std::make_unique<CudnnNormalizationPlan>(
+                NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
+                zero_centered_gamma, mode, stats, columnwise);
+          },
+          cudnn_failure);
+    } catch (const std::exception& error) {
+      cudnn_failure = std::current_exception();
+      static const bool debug = transformer_engine::getenv<bool>("NVTE_DEBUG");
+      if (debug) {
+        static const int level = transformer_engine::getenv<int>("NVTE_DEBUG_LEVEL", 0);
+        NVTE_WARN(norm_op_name(NormType, NormStage), ": cuDNN plan rejected for [", batch_size,
+                  ", ", hidden_size, "], input ", to_string(itype), ", weights ", to_string(wtype),
+                  ", ", NormStage == NVTE_Norm_Stage::Forward ? "output " : "dz ", to_string(otype),
+                  level > 0 ? concat_strings(", scaling ", to_string(mode), ", SMs ", sm_count,
+                                             ", cached ", static_cast<bool>(entry.unsupported))
+                            : "",
+                  ": ", error.what());
+      }
+      return nullptr;
     }
-  } else if (NormStage == NVTE_Norm_Stage::Forward) {
-    plan = std::make_unique<TeNormalizationPlan<ForwardKernelParams>>(
+  }
+  if (NormStage == NVTE_Norm_Stage::Forward) {
+    entry.plan = std::make_unique<TeNormalizationPlan<ForwardKernelParams>>(
         NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
         zero_centered_gamma, is_tuned);
   } else {
-    plan = std::make_unique<TeNormalizationPlan<BackwardKernelParams>>(
+    entry.plan = std::make_unique<TeNormalizationPlan<BackwardKernelParams>>(
         NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
         zero_centered_gamma, is_tuned);
   }
-  normalizationPlanMap.insert({key, std::move(plan)});
-  return normalizationPlanMap[key].get();
+  return entry.plan.get();
 }
 
 namespace {
@@ -580,8 +599,17 @@ std::atomic<CudnnNormMode>& cudnn_norm_bwd_mode_storage() {
 CudnnNormMode cudnn_norm_fwd_mode() { return cudnn_norm_fwd_mode_storage().load(); }
 CudnnNormMode cudnn_norm_bwd_mode() { return cudnn_norm_bwd_mode_storage().load(); }
 
+bool te_norm_runtime_available() {
+#if NVTE_BUILD_LEGACY_STATIC_NORM
+  return true;
+#else
+  return rtc::is_enabled();
+#endif
+}
+
 bool te_norm_kernel_available(NVTE_Norm_Type norm, NVTE_Norm_Stage stage, DType wtype, DType itype,
                               DType otype) {
+  if (!te_norm_runtime_available()) return false;
   const auto key = get_key(NVTE_Norm_Backend::Te, norm, stage, wtype, itype, otype, DType::kFloat32,
                            0, 0, false, false);
   if (stage == NVTE_Norm_Stage::Forward) {

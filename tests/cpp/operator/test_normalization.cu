@@ -8,7 +8,9 @@
 // statistics independently, then reuse the device statistics to isolate affine and gradient errors.
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
+#include <memory>
 #include <tuple>
 #include <vector>
 
@@ -20,6 +22,7 @@
 #include <transformer_engine/normalization.h>
 #include <transformer_engine/transformer_engine.h>
 #include "../test_common.h"
+#include "normalization/plan_cache.h"
 #include "test_normalization.h"
 
 using namespace transformer_engine;
@@ -103,7 +106,8 @@ inline bool cutedsl_runs_high_precision_fwd() {
 inline bool cutedsl_runs_bwd() {
   const int cc = getDeviceComputeCapability();
   return cutedsl_backend_enabled() &&
-         (cc == hopperComputeCapability || (cc >= 100 && cc < 110) || cc == 120);
+         (cc == 80 || cc == 86 || cc == 89 || cc == hopperComputeCapability ||
+          (cc >= 100 && cc < 110) || cc == 120);
 }
 
 // Backward through the C API (workspace query, then the call). With_add: RMSNorm with the fused
@@ -636,12 +640,28 @@ TEST_P(Bf16LayerNormDispatchTest, NearlyConstantRows) {
   std::fill_n(x, rows * cols, bf16(1024.f));
   for (size_t row = 0; row < rows; ++row) x[(row + 1) * cols - 1] = bf16(1032.f);
   inputs.input.from_cpu();
+  auto ref = reference_stats<bf16>(norm, inputs.input, epsilon);
+  std::vector<bf16> expected(rows * cols);
+  compute_ref_output(norm, x, inputs.gamma.rowwise_cpu_dptr<bf16>(),
+                     inputs.beta.rowwise_cpu_dptr<bf16>(), expected.data(), ref.mu, ref.rsigma,
+                     rows, cols, nullptr, 1.f, false, false);
   for (bool disable_cutedsl : {false, true}) {
     SCOPED_TRACE(disable_cutedsl);
     const DisableCuTeDSL guard(disable_cutedsl);
+    // All-ones bit patterns are NaNs for both BF16 and FP32.
+    ASSERT_EQ(cudaMemset(output.rowwise_dptr(), 0xff, rows * cols * sizeof(bf16)), cudaSuccess);
+    ASSERT_EQ(cudaMemset(stats.mu.rowwise_dptr(), 0xff, rows * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMemset(stats.rsigma.rowwise_dptr(), 0xff, rows * sizeof(float)), cudaSuccess);
     run_norm_fwd(norm, inputs.input, inputs.gamma, inputs.beta, epsilon, output, stats.mu,
                  stats.rsigma, sm_count() - margin, false);
-    check_stats<bf16>(norm, inputs.input, stats.mu, stats.rsigma, true, epsilon);
+    compare_stats(norm, stats.mu, stats.rsigma, ref);
+    const auto [atol, rtol] = getTolerances(dtype);
+    compareResults("output", output, expected.data(), true, atol, rtol);
+    const auto finite = [](auto v) { return std::isfinite(static_cast<float>(v)); };
+    EXPECT_TRUE(std::all_of(ref.mu, ref.mu + rows, finite));
+    EXPECT_TRUE(std::all_of(ref.rsigma, ref.rsigma + rows, finite));
+    const auto *out = output.rowwise_cpu_dptr<bf16>();
+    EXPECT_TRUE(std::all_of(out, out + rows * cols, finite));
   }
 }
 
@@ -680,6 +700,66 @@ TEST(NormDeviceTest, CudnnPlansFollowCurrentDevice) {
           true, stream);
     }
   }
+}
+
+TEST(NormPlanCacheTest, RetryTransientCudnnFailures) {
+  normalization::PlanCacheEntry<int> entry;
+  std::exception_ptr failure;
+  int attempts = 0;
+  const auto build = [&]() {
+    if (++attempts == 1) throw std::runtime_error("transient failure");
+    return std::make_unique<int>(42);
+  };
+  EXPECT_THROW(entry.get_or_build(build, failure), std::runtime_error);
+  EXPECT_EQ(*entry.get_or_build(build, failure), 42);
+  EXPECT_EQ(*entry.get_or_build(build, failure), 42);
+  EXPECT_EQ(attempts, 2);
+}
+
+TEST(NormPlanCacheTest, RememberUnsupportedCudnnPlans) {
+  normalization::PlanCacheEntry<int> entry;
+  std::exception_ptr failure;
+  int attempts = 0;
+  const auto build = [&]() -> std::unique_ptr<int> {
+    ++attempts;
+    throw normalization::UnsupportedCudnnPlan("unsupported graph");
+  };
+  EXPECT_THROW(entry.get_or_build(build, failure), normalization::UnsupportedCudnnPlan);
+  EXPECT_EQ(entry.get_or_build(build, failure), nullptr);
+  ASSERT_TRUE(failure);
+  EXPECT_THROW(std::rethrow_exception(failure), normalization::UnsupportedCudnnPlan);
+  EXPECT_EQ(attempts, 1);
+}
+
+TEST(NormPlanCacheTest, CuTeDSLBackwardWithKnownAlignment) {
+  if (!cutedsl_runs_bwd()) GTEST_SKIP() << "Requires CuTeDSL backward";
+  // Also run with NVTE_DISABLE_NVRTC=1 and no static CUDA kernels.
+  constexpr auto dtype = DType::kBFloat16;
+  performTest<bf16, bf16, bf16>({Variant::LayerNorm, dtype, dtype, dtype, 32, 128,
+                                 false, false, Dist::Uniform, false, 0, CudnnUse::kDisabled});
+}
+
+TEST(NormOutputTest, RejectMissingRowStorageAndStatistics) {
+  const std::vector<size_t> shape{32, 128};
+  constexpr auto dtype = DType::kFloat32;
+  NormInputs inputs(NormType::RMSNorm, 32, 128, dtype);
+  TensorWrapper z, rsigma(nullptr, std::vector<size_t>{32}, dtype);
+  TensorWrapper query;
+  Tensor workspace("workspace", std::vector<size_t>{1}, DType::kByte);
+  const auto run = [&](NVTETensor work) {
+    nvte_rmsnorm_fwd(inputs.input.data(), inputs.gamma.data(), 1e-5f, z.data(), rsigma.data(),
+                      work, sm_count(), false, nullptr);
+  };
+  z.set_columnwise_data(nullptr, dtype, std::vector<size_t>{128, 32});
+  EXPECT_THROW(run(query.data()), std::runtime_error);
+  z = TensorWrapper(nullptr, shape, dtype);
+  EXPECT_NO_THROW(run(query.data()));
+  EXPECT_THROW(run(workspace.data()), std::runtime_error);
+  z.set_rowwise_data(inputs.input.rowwise_dptr(), dtype, shape);
+  EXPECT_THROW(run(workspace.data()), std::runtime_error);
+  z.set_amax(nullptr, dtype, std::vector<size_t>{2});
+  TensorWrapper invalid;
+  EXPECT_THROW(run(invalid.data()), std::runtime_error);
 }
 
 TEST(NormPlanCacheTest, NativeBackwardWorkspaceTracksAvailableSms) {

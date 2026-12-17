@@ -123,7 +123,9 @@ void norm_fwd_then_quantize(const NVTE_Norm_Type norm, const Tensor &x, Tensor *
       (fp8_current ? kNormFwdTemporaryAlignment : 0);
   // Query with the same amax descriptor used at execution. An empty workspace denotes a query.
   const auto norm_workspace_bytes = [&]() -> size_t {
-    TensorWrapper temporary(nullptr, shape, temporary_dtype);
+    // The workspace prefix guarantees alignment even before its address is known.
+    alignas(kNormFwdTemporaryAlignment) char placeholder;
+    TensorWrapper temporary(&placeholder, shape, temporary_dtype);
     if (norm_amax != nullptr) {
       temporary.set_amax(norm_amax, DType::kFloat32, std::vector<size_t>{1});
     }

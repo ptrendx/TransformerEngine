@@ -765,9 +765,6 @@ std::vector<NormRoute> norm_bwd_routes(NVTE_Norm_Type norm, NVTE_Norm_Stage stag
                      dztype,
                      zero_centered_gamma};
     if (cutedsl && (variant != NormBwdVariant::kDefault || cutedsl_preferred(c))) {
-      // The workspace query sizes the workspace for the CuTeDSL kernels and the route after them
-      // (see norm_bwd_dispatch), which Transformer Engine's kernels size at no cost (cuDNN builds
-      // a graph for it).
       routes = filter({R::kCuTeDSL, R::kTe, R::kCudnn}, available);
     } else if (cudnn_preferred(c)) {
       routes = filter({R::kCudnn, R::kTe, R::kCuTeDSL}, available);

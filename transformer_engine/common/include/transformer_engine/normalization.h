@@ -34,11 +34,16 @@ extern "C" {
  * Pass empty mu and rsigma tensors to omit statistics for inference.
  *
  * Quantized output uses the default quantization options (see nvte_layernorm_fwd_v2).
- * Normalized values may be rounded before quantization. Tensor-scaled FP8 requires rowwise
- * storage and optionally writes a transpose.
+ * Normalized values may be rounded before quantization. High-precision and tensor-scaled
+ * FP8 outputs require rowwise storage. Tensor-scaled FP8 also requires a writable reciprocal
+ * scale shared with the optional transpose. A supplied scale selects delayed scaling and
+ * accumulates the unscaled amax if requested. An amax without a scale selects current scaling.
+ * Each scale, reciprocal scale and amax is a single FP32 value.
  *
  * Pass an empty workspace to query its required shape and dtype. Use the same tensor
- * descriptors, backend settings and SM count for the query and execution.
+ * descriptors, backend and quantization settings and SM count for the query and execution.
+ * Data pointers may be null at query time. Preserve the alignment of supplied pointers and
+ * indicate delayed scaling with a non-null scale when also requesting amax.
  *
  *  \param[in]     x                   Input tensor of shape [..., H].
  *  \param[in]     gamma               Gamma tensor of shape [H].
@@ -60,8 +65,9 @@ void nvte_layernorm_fwd(const NVTETensor x, const NVTETensor gamma, const NVTETe
 
 /*! \brief Compute LayerNorm on the input, quantizing the output with a quantization config.
  *
- * See nvte_layernorm_fwd for workspace and output requirements. For a cross-process amax
- * reduction, call normalization and quantization separately.
+ * See nvte_layernorm_fwd for workspace and output requirements. Use identical quantization
+ * settings for the workspace query and execution. For a cross-process amax reduction, call
+ * normalization and quantization separately.
  *
  *  \param[in]     x                   Input tensor of shape [..., H].
  *  \param[in]     gamma               Gamma tensor of shape [H].
@@ -133,13 +139,16 @@ void nvte_layernorm_bwd(const NVTETensor dz, const NVTETensor x, const NVTETenso
  * Pass an empty rsigma tensor to omit statistics for inference.
  *
  * Quantized output uses the default quantization options (see nvte_rmsnorm_fwd_v2).
- * Normalized values may be rounded before quantization. Tensor-scaled FP8 requires rowwise
- * storage and optionally writes a transpose.
- * A supplied scale selects delayed scaling and accumulates the unscaled amax if requested.
- * Supplying amax without a scale selects current scaling. Both write the reciprocal scale.
+ * Normalized values may be rounded before quantization. High-precision and tensor-scaled
+ * FP8 outputs require rowwise storage. Tensor-scaled FP8 also requires a writable reciprocal
+ * scale shared with the optional transpose. A supplied scale selects delayed scaling and
+ * accumulates the unscaled amax if requested. An amax without a scale selects current scaling.
+ * Each scale, reciprocal scale and amax is a single FP32 value.
  *
  * Pass an empty workspace to query its required shape and dtype. Use the same tensor
- * descriptors, backend settings and SM count for the query and execution.
+ * descriptors, backend and quantization settings and SM count for the query and execution.
+ * Data pointers may be null at query time. Preserve the alignment of supplied pointers and
+ * indicate delayed scaling with a non-null scale when also requesting amax.
  *
  *  \param[in]     x                   Input tensor of shape [..., H].
  *  \param[in]     gamma               Gamma tensor of shape [H].
@@ -158,8 +167,9 @@ void nvte_rmsnorm_fwd(const NVTETensor x, const NVTETensor gamma, const float ep
 
 /*! \brief Compute RMSNorm, quantizing the output with a quantization config.
  *
- * See nvte_rmsnorm_fwd for workspace and output requirements. For a cross-process amax
- * reduction, call normalization and quantization separately.
+ * See nvte_rmsnorm_fwd for workspace and output requirements. Use identical quantization
+ * settings for the workspace query and execution. For a cross-process amax reduction, call
+ * normalization and quantization separately.
  *
  *  \param[in]     x                   Input tensor of shape [..., H].
  *  \param[in]     gamma               Gamma tensor of shape [H].

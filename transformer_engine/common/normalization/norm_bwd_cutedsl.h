@@ -324,8 +324,7 @@ inline std::optional<size_t> norm_bwd_cutedsl_workspace_query(
     const Tensor &dgamma, const Tensor *dbeta, const int multiprocessorCount,
     const bool zero_centered_gamma, NormBwdVariant variant, bool alignment_unknown,
     std::string *reason) {
-  // The plans of the CUDA kernels, which the caller creates next, query the occupancy of their
-  // kernels in the thread's current CUDA context (e.g. in PyTorch's autograd threads).
+  // Kernel compilation needs the thread's current CUDA context (e.g. in autograd threads).
   checkCuDriverContext(nullptr);
   const std::optional<NormBwdKernel> kernel = get_norm_bwd_cutedsl_kernel(
       norm, dz, x, add, mu, rsigma, gamma, dx, dgamma, dbeta, zero_centered_gamma, variant, reason);
@@ -334,13 +333,14 @@ inline std::optional<size_t> norm_bwd_cutedsl_workspace_query(
     return std::nullopt;
   }
   size_t bytes = norm_bwd_cutedsl_partial_bytes(*kernel, norm, x, multiprocessorCount);
-  if (alignment_unknown && variant != NormBwdVariant::kDefault) {
-    // A metadata-only query cannot tell whether the persistent fallback will be needed.
-    // Its wide LayerNorm layouts use at most two CTAs per SM (see _choose_layout)
-    // and at most one partial per row. Reserve space without compiling another kernel.
+  if (alignment_unknown && (variant != NormBwdVariant::kDefault || kernel->uses_pipeline)) {
+    // Less alignment can disable bulk copies or the wide LayerNorm variants. Bound the
+    // persistent fallback by the CTA limit in choose_layout and one partial per row.
     const auto [rows, cols] = x.flat_2d_dims();
-    const size_t max_partials = std::min(rows, size_t{2} * cuda::sm_count());
-    bytes = std::max(bytes, 2 * max_partials * norm_bwd_partial_cols(cols) * sizeof(float));
+    const size_t ctas_per_sm = cols <= 1024 ? 4 : 2;
+    const size_t max_partials = std::min(rows, ctas_per_sm * cuda::sm_count());
+    const size_t num_stats = norm == NVTE_Norm_Type::LayerNorm ? 2 : 1;
+    bytes = std::max(bytes, num_stats * max_partials * norm_bwd_partial_cols(cols) * sizeof(float));
   }
   return bytes + 16;
 }

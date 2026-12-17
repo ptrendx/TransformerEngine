@@ -26,6 +26,7 @@
 #include "../cudnn_utils.h"
 #include "../util/system.h"
 #include "kernel_params.h"
+#include "plan_cache.h"
 
 namespace transformer_engine {
 
@@ -242,13 +243,14 @@ class NormalizationPlanRegistry {
   }
 
   // The plan of the backend, created on first use and cached. For cuDNN, null if cuDNN cannot
-  // build a graph for the configuration (also cached), so that the caller can fall back.
+  // build a graph. Cache only definitive rejections and preserve the cause for dispatch.
   NormalizationPlanBase* getNormalizationPlan(
-      NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType, NVTE_Norm_Stage NormStage,
-      DType wtype, DType itype, DType otype, const size_t batch_size, const size_t hidden_size,
-      const size_t sm_count, const bool zero_centered_gamma, const bool is_aligned,
-      const NVTEScalingMode mode = NVTE_DELAYED_TENSOR_SCALING, const bool stats = true,
-      const bool columnwise = false, const bool gamma_in_weight_dtype = false);
+      std::exception_ptr& cudnn_failure, NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType,
+      NVTE_Norm_Stage NormStage, DType wtype, DType itype, DType otype, const size_t batch_size,
+      const size_t hidden_size, const size_t sm_count, const bool zero_centered_gamma,
+      const bool is_aligned, const NVTEScalingMode mode = NVTE_DELAYED_TENSOR_SCALING,
+      const bool stats = true, const bool columnwise = false,
+      const bool gamma_in_weight_dtype = false);
 
  private:
   NormalizationPlanRegistry() {}
@@ -256,7 +258,7 @@ class NormalizationPlanRegistry {
   NormalizationPlanRegistry& operator=(const NormalizationPlanRegistry&) = delete;
 
   using PlanMap =
-      std::unordered_map<TupleKeyType, std::unique_ptr<NormalizationPlanBase>, TupleHash>;
+      std::unordered_map<TupleKeyType, PlanCacheEntry<NormalizationPlanBase>, TupleHash>;
   std::map<std::pair<int, size_t>, PlanMap> normalizationPlanMaps;
 };
 
@@ -325,6 +327,8 @@ bool is_ptr_aligned(const Args*... ptrs) {
 enum class CudnnNormMode { kDefault, kDisabled, kForced };
 CudnnNormMode cudnn_norm_fwd_mode();
 CudnnNormMode cudnn_norm_bwd_mode();
+
+bool te_norm_runtime_available();
 
 // Whether Transformer Engine's CUDA kernels (not the fused RMSNorm + MXFP8 one) have a kernel for
 // the stage and types (otype: the output type of the forward, the weight type of the backward).
