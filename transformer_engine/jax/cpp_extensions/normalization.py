@@ -1000,7 +1000,7 @@ def _norm_quantization_input_dtype(dtype, quantizer):
 
 
 def _preserve_norm_storage(output):
-    """Keep XLA from bypassing the stored dtype when fusing native norm and quantization."""
+    """Keep XLA from eliminating a required rounding step in native normalization."""
     return jax.lax.optimization_barrier(output)
 
 
@@ -1019,8 +1019,8 @@ def _norm_scale(gamma, zero_centered_gamma):
     scale = gamma.astype(jnp.float32)
     if zero_centered_gamma:
         scale += 1.0
-        if os.getenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE") == "1":
-            scale = scale.astype(gamma.dtype).astype(jnp.float32)
+        if gamma.dtype != jnp.float32 and os.getenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE") == "1":
+            scale = _preserve_norm_storage(scale.astype(gamma.dtype)).astype(jnp.float32)
     return scale
 
 

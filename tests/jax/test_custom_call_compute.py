@@ -692,7 +692,10 @@ def alternating_unit_norm_input(rows, dtype):
 
 
 @pytest.mark.parametrize("weight_precision", [False, True])
-def test_norm_zero_centered_gamma_precision(weight_precision, monkeypatch):
+@pytest.mark.parametrize(
+    "dtype,offset", [(jnp.bfloat16, 2**-9), (jnp.float16, 2**-12), (jnp.float32, 2**-12)]
+)
+def test_norm_zero_centered_gamma_precision(weight_precision, dtype, offset, monkeypatch):
     """The native forward and VJP round the gamma offset only on request."""
     monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "false")
     monkeypatch.delenv("NVTE_NORM_FWD_USE_CUDNN", raising=False)
@@ -701,7 +704,7 @@ def test_norm_zero_centered_gamma_precision(weight_precision, monkeypatch):
     else:
         monkeypatch.delenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE", raising=False)
     x = alternating_unit_norm_input(32, jnp.float32)
-    gamma = jnp.full((128,), 2**-9, jnp.bfloat16)
+    gamma = jnp.full((128,), offset, dtype)
     # Orthogonal to both the input and the constant vector, so dx = dz * scale.
     dz = jnp.tile(jnp.array([1.0, 1.0, -1.0, -1.0], jnp.float32), (32, 32))
 
@@ -714,7 +717,7 @@ def test_norm_zero_centered_gamma_precision(weight_precision, monkeypatch):
         return y, pullback(dz)[0]
 
     y, dx = run(x, gamma, dz)
-    scale = 1.0 if weight_precision else 1.0 + 2**-9
+    scale = 1.0 if weight_precision and dtype != jnp.float32 else 1.0 + offset
     np.testing.assert_array_equal(y, x * scale)
     np.testing.assert_array_equal(dx, dz * scale)
 
