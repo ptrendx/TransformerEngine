@@ -453,6 +453,9 @@ Torch Compilation and Fusion
 LayerNorm/RMSNorm specific
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+The common library reads each cuDNN normalization preference on first use. To reread both
+preferences after changing the environment, call ``nvte_reset_cudnn_norm_selection()``.
+
 .. envvar:: NVTE_NORM_FWD_USE_CUDNN
 
    :Type: ``int`` (0 or 1), or unset
@@ -519,13 +522,17 @@ Debugging and Profiling
 
    :Type: ``int`` (0 or 1)
    :Default: ``0``
-   :Description: Enable debug mode. When set to ``1``, enables verbose debug output and additional checks in attention operations.
+   :Description: Set to ``1`` to enable verbose output and additional checks in attention operations
+                 and log why cuDNN rejected a normalization plan. Normalization caches the debug
+                 settings on the first plan rejection.
 
 .. envvar:: NVTE_DEBUG_LEVEL
 
    :Type: ``int`` (0, 1, or 2)
    :Default: ``0``
-   :Description: Debug verbosity level. Higher values enable more verbose debug output. Only effective when :envvar:`NVTE_DEBUG` is set to ``1``.
+   :Description: Debug verbosity level. For normalization, levels 1 and 2 include the scaling mode,
+                 SM count and whether the rejection was cached. Only effective when
+                 :envvar:`NVTE_DEBUG` is set to ``1``.
 
 .. envvar:: NVTE_PRINT_LAYER_NUMBER
 

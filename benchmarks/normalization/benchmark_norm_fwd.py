@@ -5,6 +5,8 @@
 """Benchmark LayerNorm and RMSNorm forward with BF16, FP8, MXFP8 and NVFP4 output across TE backends.
 
 The unfused variants normalize into BF16 before separate quantization.
+NVTX labels name the requested backend preference. Verify the actual kernels and launch
+dimensions in the Nsight Systems nvtx_kern_sum report before attributing a timing to a backend.
 Each NVTX range contains one warmed-up call. Inputs rotate across buffers targeting four
 times L2 capacity, capped by --iters. Divide logical bytes by the median projected GPU
 duration in nanoseconds for effective bandwidth in GB/s.
@@ -40,7 +42,6 @@ from transformer_engine.pytorch import (
 )
 
 CORE_LIB = ctypes.CDLL(str(_get_shared_object_file("core")))
-CORE_LIB.nvte_enable_cudnn_norm_fwd.argtypes = [ctypes.c_bool]
 CORE_LIB.nvte_reset_cudnn_norm_selection.argtypes = []
 EPS = 1e-5
 ZERO_CENTERED_GAMMA = False  # set by --zero-centered-gamma
@@ -60,26 +61,24 @@ FORMATS = (
 
 @contextlib.contextmanager
 def backend(variant):
-    """Select the normalization backend of a variant for the calls in this context."""
-    use_cutedsl = variant.startswith("cutedsl") or variant == "default"
-    use_cudnn = variant == "cudnn"
-    saved = os.environ.pop("NVTE_NORM_FWD_USE_CUDNN", None)
-    if variant == "default":
-        CORE_LIB.nvte_reset_cudnn_norm_selection()
-    else:
-        os.environ["NVTE_NORM_FWD_USE_CUDNN"] = "1" if use_cudnn else "0"
-        CORE_LIB.nvte_enable_cudnn_norm_fwd(use_cudnn)
-    CORE_LIB.nvte_set_cutedsl_backend(int(use_cutedsl))
+    """Set the requested backend preference for one configuration."""
+    key = "NVTE_NORM_FWD_USE_CUDNN"
+    saved = os.environ.pop(key, None)
     try:
+        if variant != "default":
+            os.environ[key] = "1" if variant == "cudnn" else "0"
+        CORE_LIB.nvte_reset_cudnn_norm_selection()
+        CORE_LIB.nvte_set_cutedsl_backend(
+            int(variant == "default" or variant.startswith("cutedsl"))
+        )
         yield
     finally:
-        os.environ["NVTE_NORM_FWD_USE_CUDNN"] = "0"
-        CORE_LIB.nvte_set_cutedsl_backend(0)
-        CORE_LIB.nvte_enable_cudnn_norm_fwd(False)
         if saved is None:
-            os.environ.pop("NVTE_NORM_FWD_USE_CUDNN", None)
+            os.environ.pop(key, None)
         else:
-            os.environ["NVTE_NORM_FWD_USE_CUDNN"] = saved
+            os.environ[key] = saved
+        CORE_LIB.nvte_reset_cudnn_norm_selection()
+        CORE_LIB.nvte_set_cutedsl_backend(int(os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND", "1") != "0"))
 
 
 @contextlib.contextmanager
@@ -340,7 +339,14 @@ def check_variant(norm, variant, call, x, swizzled, fmt):
         declined = [line for line in err if "not chosen because" in line and tag in line]
         if declined:
             return "CuTeDSL declined: " + declined[0].split("because", 1)[1].strip()
-    out = out[0]
+    out, mu, rsigma = out
+    sample = x[:8].float()
+    if norm == "layernorm":
+        mean = sample.mean(1)
+        torch.testing.assert_close(mu[:8], mean, rtol=1e-4, atol=1e-5)
+        sample = sample - mean[:, None]
+    expected = (sample.square().mean(1) + EPS).rsqrt()
+    torch.testing.assert_close(rsigma[:8], expected, rtol=1e-4, atol=1e-6)
     if fmt.startswith("mxfp8") and out._with_gemm_swizzled_scales != swizzled:
         return "different scale layout"
     return None
@@ -373,7 +379,7 @@ def profile_case(norm, fmt, variant, tokens, hidden, args):
         if problem is not None:
             return problem
         tag = (
-            f"{norm}_fwd_{fmt}_{variant}_{tokens}x{hidden}_{args.input_dtype}"
+            f"{norm}_fwd_{fmt}_requested={variant}_{tokens}x{hidden}_{args.input_dtype}"
             f"_swizzled{args.swizzled}_margin{args.sm_margin}_zcg{int(ZERO_CENTERED_GAMMA)}"
         )
         for i in range(args.iters):
@@ -410,6 +416,8 @@ def main():
     ZERO_CENTERED_GAMMA = args.zero_centered_gamma
 
     props = torch.cuda.get_device_properties(0)
+    if not 0 <= args.sm_margin < props.multi_processor_count:
+        parser.error("--sm-margin must be nonnegative and leave at least one SM")
     print(
         f"# {props.name}, {args.input_dtype} input, BF16 weights,"
         f" {props.multi_processor_count} SMs, L2 {props.L2_cache_size >> 20} MiB, torch"
@@ -429,7 +437,7 @@ def main():
                     for variant in args.variants:
                         reason = profile_case(norm, fmt, variant, tokens, hidden, args)
                         if reason:
-                            print(f"  {variant}: {reason}", flush=True)
+                            print(f"  requested={variant}: {reason}", flush=True)
                     torch.cuda.empty_cache()
 
 

@@ -5,6 +5,8 @@
 """Benchmark LayerNorm and RMSNorm backward across TE backends.
 
 Backward variants share the same inputs and precomputed FP32 statistics.
+NVTX labels name the requested backend preference. Verify the actual kernels and launch
+dimensions in the Nsight Systems nvtx_kern_sum report before attributing a timing to a backend.
 Each NVTX range contains one warmed-up call. Inputs rotate across buffers targeting four
 times L2 capacity, capped by --iters. Divide logical bytes by the median projected GPU
 duration in nanoseconds for effective bandwidth in GB/s.
@@ -34,9 +36,9 @@ import transformer_engine_torch as tex
 from transformer_engine.common import _get_shared_object_file
 
 CORE_LIB = ctypes.CDLL(str(_get_shared_object_file("core")))
-CORE_LIB.nvte_enable_cudnn_norm_bwd.argtypes = [ctypes.c_bool]
+CORE_LIB.nvte_reset_cudnn_norm_selection.argtypes = []
 EPS = 1e-5
-VARIANTS = ("cutedsl", "te", "cudnn")
+VARIANTS = ("default", "cutedsl", "te", "cudnn")
 OPS = ("bwd", "bwd_add")
 # Shape sets of --shapes: lists of (hidden sizes, token counts), each a cross product. "grid" is
 # a set of power-of-two-like hidden sizes with large token counts; "off-grid" has other common
@@ -58,15 +60,24 @@ DTYPES = {
 
 @contextlib.contextmanager
 def backend(variant):
-    """Select the normalization backend of a variant for the calls in this context."""
-    use_cudnn = variant == "cudnn"
-    CORE_LIB.nvte_set_cutedsl_backend(int(variant == "cutedsl"))
-    CORE_LIB.nvte_enable_cudnn_norm_bwd(use_cudnn)
+    """Set the requested backend preference for one configuration."""
+    key = "NVTE_NORM_BWD_USE_CUDNN"
+    saved = os.environ.pop(key, None)
     try:
+        if variant != "default":
+            os.environ[key] = "1" if variant == "cudnn" else "0"
+        CORE_LIB.nvte_reset_cudnn_norm_selection()
+        CORE_LIB.nvte_set_cutedsl_backend(
+            int(variant == "default" or variant.startswith("cutedsl"))
+        )
         yield
     finally:
-        CORE_LIB.nvte_set_cutedsl_backend(0)
-        CORE_LIB.nvte_enable_cudnn_norm_bwd(False)
+        if saved is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = saved
+        CORE_LIB.nvte_reset_cudnn_norm_selection()
+        CORE_LIB.nvte_set_cutedsl_backend(int(os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND", "1") != "0"))
 
 
 @contextlib.contextmanager
@@ -126,22 +137,22 @@ def make_inputs(norm, tokens, hidden, num_buffers, gen, itype, wtype, offset):
     return gamma, sets
 
 
-def make_call(norm, op, gamma):
+def make_call(norm, op, gamma, sm_margin=0):
     """A function running one backward on an input set."""
     if norm == "layernorm":
-        return lambda s: tex.layernorm_bwd(s[0], s[1], s[2], s[3], gamma, 0, False)
+        return lambda s: tex.layernorm_bwd(s[0], s[1], s[2], s[3], gamma, sm_margin, False)
     if op == "bwd_add":
-        return lambda s: tex.rmsnorm_bwd_add(s[0], s[1], s[4], s[3], gamma, 0, False)
-    return lambda s: tex.rmsnorm_bwd(s[0], s[1], s[3], gamma, 0, False)
+        return lambda s: tex.rmsnorm_bwd_add(s[0], s[1], s[4], s[3], gamma, sm_margin, False)
+    return lambda s: tex.rmsnorm_bwd(s[0], s[1], s[3], gamma, sm_margin, False)
 
 
-def check_variant(norm, variant, call, inputs):
+def check_variant(norm, variant, call, inputs, gamma):
     """Run the first calls (compiling CuTeDSL kernels); returns why the variant cannot be timed,
     or None."""
     tag = {"layernorm": "LayerNorm backward", "rmsnorm": "RMSNorm backward"}[norm]
     try:
         with captured_stderr() as err:
-            call(inputs)
+            grads = call(inputs)
             torch.cuda.synchronize()
     except Exception as e:  # pylint: disable=broad-except
         return f"not run ({str(e).splitlines()[0][:100]})"
@@ -149,6 +160,20 @@ def check_variant(norm, variant, call, inputs):
         declined = [line for line in err if "not chosen because" in line and tag in line]
         if declined:
             return "CuTeDSL declined: " + declined[0].split("because", 1)[1].strip()
+    # Check a few complete rows against the normalization derivative before profiling.
+    dz, x, mu, rsigma, *add = inputs
+    y = x[:8].float()
+    if mu is not None:
+        y = y - mu[:8, None]
+    y = y * rsigma[:8, None]
+    dy = dz[:8].float() * gamma.float()
+    dx = dy - (dy * y).mean(1, keepdim=True) * y
+    if mu is not None:
+        dx -= dy.mean(1, keepdim=True)
+    dx *= rsigma[:8, None]
+    if add:
+        dx += add[0][:8]
+    torch.testing.assert_close(grads[0][:8], dx.to(x.dtype), rtol=0.008, atol=0.002)
     return None
 
 
@@ -166,11 +191,11 @@ def profile_case(norm, op, variant, tokens, hidden, dtype_name, args):
     if op == "bwd_add":
         sets = [s + (randn((tokens, hidden), wtype, gen, args.misalign),) for s in sets]
     with backend(variant):
-        call = make_call(norm, op, gamma)
-        problem = check_variant(norm, variant, call, sets[0])
+        call = make_call(norm, op, gamma, args.sm_margin)
+        problem = check_variant(norm, variant, call, sets[0], gamma)
         if problem is not None:
             return problem
-        tag = f"{norm}_{op}_{variant}_{tokens}x{hidden}_{dtype_name}_offset{args.misalign}"
+        tag = f"{norm}_{op}_requested={variant}_{tokens}x{hidden}_{dtype_name}_offset{args.misalign}_margin{args.sm_margin}"
         for i in range(args.iters):
             with torch.cuda.nvtx.range(tag):
                 call(sets[(i + 1) % num_buffers])
@@ -201,6 +226,7 @@ def main():
     parser.add_argument(
         "--misalign", type=int, default=0, help="elements by which x, dz and add are offset"
     )
+    parser.add_argument("--sm-margin", type=int, default=0, help="SMs reserved (sm_margin)")
     parser.add_argument("--tokens", nargs="+", type=int, default=None)
     parser.add_argument("--profile", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--iters", type=int, default=20, help="profiled calls per configuration")
@@ -217,6 +243,8 @@ def main():
     hidden_tokens = sorted(set(hidden_tokens), key=hidden_tokens.index)
 
     props = torch.cuda.get_device_properties(0)
+    if not 0 <= args.sm_margin < props.multi_processor_count:
+        parser.error("--sm-margin must be nonnegative and leave at least one SM")
     print(
         f"# {props.name}, {props.multi_processor_count} SMs, L2 {props.L2_cache_size >> 20} MiB,"
         f" torch {torch.__version__}, CUDA {torch.version.cuda}, cuDNN"
@@ -237,7 +265,7 @@ def main():
                     for variant in args.variants:
                         reason = profile_case(norm, op, variant, tokens, hidden, dtype_name, args)
                         if reason:
-                            print(f"  {variant}: {reason}", flush=True)
+                            print(f"  requested={variant}: {reason}", flush=True)
                     torch.cuda.empty_cache()
 
 
