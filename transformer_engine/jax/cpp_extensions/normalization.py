@@ -63,16 +63,6 @@ def get_backward_sm_margin():
     return int(os.getenv("NVTE_BWD_LAYERNORM_SM_MARGIN", "0"))
 
 
-@cache
-def is_norm_fwd_cudnn_enabled(scaling_mode: ScalingMode) -> bool:
-    """Retrieves whether CuDNN norm fwd is enabled."""
-    # MXFP8_1D_SCALING always uses CuDNN currently
-    return (
-        int(os.getenv("NVTE_NORM_FWD_USE_CUDNN", "0")) == 1
-        or scaling_mode == ScalingMode.MXFP8_1D_SCALING
-    )
-
-
 def _unpad_scale_inv(scale_inv, unpadded_shape):
     """Extract logical scale rows and columns from the padded TE buffer.
 
@@ -84,17 +74,6 @@ def _unpad_scale_inv(scale_inv, unpadded_shape):
     return scale_inv.reshape(-1, scale_inv.shape[-1])[:rows, : unpadded_shape[-1]].reshape(
         unpadded_shape
     )
-
-
-@cache
-def is_norm_zero_centered_gamma_in_weight_dtype(scaling_mode: ScalingMode) -> bool:
-    """Retrieves whether norm should compute `gamma += 1.0` for zero-centered gamma
-    in weight dtype as opposed to compute dtype."""
-    if not is_norm_fwd_cudnn_enabled(scaling_mode):
-        # If CuDNN is not enabled, we use the TE backend which uses the compute dtype not weight dtype
-        # Remove this when TE supports gamma += 1.0 in weight dtype
-        return False
-    return int(os.getenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE", "0")) == 1
 
 
 class NormFwdPrimitive(BasePrimitive):
@@ -1025,23 +1004,37 @@ def _preserve_norm_storage(output):
     return jax.lax.optimization_barrier(output)
 
 
+def _needs_native_mixed_norm(x, gamma, out_dtype):
+    """Use native JAX for FP32 inputs and matching 16-bit weights and output without CuTeDSL."""
+    return (
+        x.dtype == jnp.float32
+        and gamma.dtype == out_dtype
+        and out_dtype in (jnp.bfloat16, jnp.float16)
+        and os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND") == "0"
+    )
+
+
+def _norm_scale(gamma, zero_centered_gamma):
+    """Compute the FP32 scale, optionally rounding the offset sum to the weight dtype."""
+    scale = gamma.astype(jnp.float32)
+    if zero_centered_gamma:
+        scale += 1.0
+        if os.getenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE") == "1":
+            scale = scale.astype(gamma.dtype).astype(jnp.float32)
+    return scale
+
+
 def _jax_layernorm(x, gamma, beta, zero_centered_gamma, epsilon, quantizer=None, out_dtype=None):
     """
     JAX native layernorm implementation
     """
     out_dtype = x.dtype if out_dtype is None else out_dtype
     x_ = jnp.asarray(x, jnp.float32)
-    if not is_norm_zero_centered_gamma_in_weight_dtype(
-        quantizer.scaling_mode if quantizer else ScalingMode.NO_SCALING
-    ):
-        gamma = gamma.astype(jnp.float32)
     mean = jnp.mean(x_, axis=-1, keepdims=True)
     var = jnp.mean(jnp.square(x_ - mean), axis=-1, keepdims=True)
     rsigma = jax.lax.rsqrt(var + epsilon)
     normed_input = (x_ - mean) * rsigma
-    if zero_centered_gamma:
-        gamma += 1.0
-    output = normed_input * gamma + beta
+    output = normed_input * _norm_scale(gamma, zero_centered_gamma) + beta
 
     if quantizer:
         output = output.astype(_norm_quantization_input_dtype(x.dtype, quantizer))
@@ -1059,16 +1052,10 @@ def _jax_rmsnorm(x, gamma, zero_centered_gamma, epsilon, quantizer=None, out_dty
     """
     out_dtype = x.dtype if out_dtype is None else out_dtype
     x_ = jnp.asarray(x, jnp.float32)
-    if not is_norm_zero_centered_gamma_in_weight_dtype(
-        quantizer.scaling_mode if quantizer else ScalingMode.NO_SCALING
-    ):
-        gamma = gamma.astype(jnp.float32)
     var = jnp.mean(jnp.square(x_), axis=-1, keepdims=True)
     rsigma = jax.lax.rsqrt(var + epsilon)
     normed_input = x_ * rsigma
-    if zero_centered_gamma:
-        gamma += 1.0
-    output = normed_input * gamma
+    output = normed_input * _norm_scale(gamma, zero_centered_gamma)
 
     if quantizer:
         output = output.astype(_norm_quantization_input_dtype(x.dtype, quantizer))
@@ -1118,7 +1105,9 @@ def layernorm_fwd(
         - Reciprocal of the standard deviation of the input tensor. Shape: (..., 1)
     """
     out_dtype = dtypes.canonicalize_dtype(x.dtype if out_dtype is None else out_dtype)
-    if not NormFwdPrimitive.enabled():
+    if not NormFwdPrimitive.enabled() or (
+        quantizer is None and _needs_native_mixed_norm(x, gamma, out_dtype)
+    ):
         norm_dtype = (
             out_dtype if quantizer is None else _norm_quantization_input_dtype(x.dtype, quantizer)
         )
@@ -1292,7 +1281,7 @@ def layernorm_bwd(
         - Gradient of the bias parameter (beta).
             Shape: (K,)
     """
-    if not NormBwdPrimitive.enabled():
+    if not NormBwdPrimitive.enabled() or _needs_native_mixed_norm(x, gamma, dz.dtype):
         _, vjp_func = jax.vjp(
             partial(
                 _jax_layernorm,
@@ -1355,7 +1344,9 @@ def rmsnorm_fwd(
             Shape: (..., 1)
     """
     out_dtype = dtypes.canonicalize_dtype(x.dtype if out_dtype is None else out_dtype)
-    if not NormFwdPrimitive.enabled():
+    if not NormFwdPrimitive.enabled() or (
+        quantizer is None and _needs_native_mixed_norm(x, gamma, out_dtype)
+    ):
         norm_dtype = (
             out_dtype if quantizer is None else _norm_quantization_input_dtype(x.dtype, quantizer)
         )
@@ -1520,7 +1511,7 @@ def rmsnorm_bwd(
         - Gradient of the scale parameter (gamma).
             Shape: (K,)
     """
-    if not NormBwdPrimitive.enabled():
+    if not NormBwdPrimitive.enabled() or _needs_native_mixed_norm(x, gamma, dz.dtype):
         _, vjp_func = jax.vjp(
             partial(
                 _jax_rmsnorm,

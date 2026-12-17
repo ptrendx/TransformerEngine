@@ -5,6 +5,8 @@
 import importlib
 import inspect
 import os
+import subprocess
+import sys
 import warnings
 from types import SimpleNamespace
 
@@ -33,7 +35,6 @@ from transformer_engine.jax.cpp_extensions.normalization import (
     NormFwdPrimitive,
     _jax_layernorm,
     _jax_rmsnorm,
-    is_norm_zero_centered_gamma_in_weight_dtype,
 )
 from transformer_engine.jax.cpp_extensions.quantization import (
     _jax_quantize,
@@ -394,13 +395,161 @@ NORM_OUTPUT_DTYPES = {
 }
 
 
+def _require_norm_cutedsl():
+    if os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND", "1") == "0":
+        pytest.skip("The CuTeDSL backend is disabled")
+    pytest.importorskip("tvm_ffi")
+    pytest.importorskip("cutlass")
+    sm = transformer_engine_jax.get_device_compute_capability(0)
+    if sm not in (80, 86, 89, 90, 120) and not 100 <= sm < 110:
+        pytest.skip("CuTeDSL normalization forward and backward are unavailable on this GPU")
+
+
+def _check_norm_workspace_concurrency():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    dtype = transformer_engine_jax.DType
+    bf16 = dtype.kBFloat16
+    norm = transformer_engine_jax.NVTE_Norm_Type.LayerNorm
+    layout = QuantizeLayout.ROWWISE.value
+
+    def forward(width):
+        return transformer_engine_jax.get_norm_fwd_workspace_sizes(
+            128,
+            width,
+            bf16,
+            bf16,
+            bf16,
+            norm,
+            ScalingMode.NO_SCALING.value,
+            False,
+            0.0,
+            0,
+            layout,
+            dtype.kFloat32,
+            (1,),
+            (1,),
+            False,
+        )
+
+    def backward(width):
+        return transformer_engine_jax.get_norm_bwd_workspace_sizes(
+            128, width, bf16, bf16, bf16, norm, False, 0
+        )
+
+    def dbias():
+        return transformer_engine_jax.get_dbias_quantize_workspace_sizes(
+            128,
+            128,
+            bf16,
+            dtype.kFloat8E4M3,
+            dtype.kFloat8E8M0,
+            ScalingMode.MXFP8_1D_SCALING.value,
+            layout,
+        )
+
+    def race(*queries):
+        barrier = Barrier(len(queries))
+
+        def run(query):
+            barrier.wait()
+            ((shape, _),) = query()
+            assert shape and all(dim > 0 for dim in shape)
+
+        with ThreadPoolExecutor(len(queries)) as pool:
+            list(pool.map(run, queries))
+
+    # Race initialization of the shared registry before populating either kernel cache.
+    if is_mxfp8_supported:
+        race(partial(forward, 512), dbias)
+    for query in (forward, backward):
+        race(partial(query, 128), partial(query, 128))
+        race(partial(query, 256), partial(query, 384))
+
+    x = alternating_unit_norm_input(128, jnp.bfloat16)
+    gamma = jnp.ones((128,), x.dtype)
+    y, pullback = jax.vjp(
+        lambda x: layernorm(x, gamma, jnp.zeros_like(gamma), "layernorm", epsilon=0.0), x
+    )
+    np.testing.assert_array_equal(y, x)
+    np.testing.assert_array_equal(pullback(jnp.ones_like(y))[0], jnp.zeros_like(x))
+
+
+def test_norm_workspace_concurrency():
+    """Cold workspace queries must complete even when compilation calls back into Python."""
+    _require_norm_cutedsl()
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from test_custom_call_compute import _check_norm_workspace_concurrency;"
+                " _check_norm_workspace_concurrency()"
+            ),
+        ],
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        env=dict(
+            os.environ,
+            XLA_PYTHON_CLIENT_PREALLOCATE="false",
+            NVTE_JAX_CUSTOM_CALLS="true",
+            NVTE_NORM_FWD_USE_CUDNN="0",
+            NVTE_NORM_BWD_USE_CUDNN="0",
+        ),
+        check=True,
+        timeout=180,
+    )
+
+
+@pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
+@pytest.mark.parametrize("jit_enabled", [False, True])
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
+def test_norm_mixed_precision_without_cutedsl(norm_type, jit_enabled, dtype, monkeypatch):
+    """JAX and Flax retain FP32 inputs when the mixed custom call is unavailable."""
+    from transformer_engine.jax.flax import LayerNorm
+
+    monkeypatch.setenv("NVTE_ENABLE_CUTEDSL_BACKEND", "0")
+    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "true")
+    keys = jax.random.split(jax.random.key(0), 4)
+    x = jax.random.normal(keys[0], (32, 128), dtype=jnp.float32)
+    gamma = jax.random.normal(keys[1], (128,)).astype(dtype)
+    beta = jax.random.normal(keys[2], (128,)).astype(dtype) if norm_type == "layernorm" else None
+    dz = jax.random.normal(keys[3], x.shape).astype(dtype)
+    module = LayerNorm(layernorm_type=norm_type, dtype=dtype, out_dtype=dtype)
+
+    def reference(x, gamma, beta):
+        if beta is not None:
+            x = x - x.mean(axis=-1, keepdims=True)
+        y = x * jax.lax.rsqrt((x * x).mean(axis=-1, keepdims=True) + module.epsilon)
+        y = y * gamma.astype(jnp.float32)
+        return (y if beta is None else y + beta.astype(jnp.float32)).astype(dtype)
+
+    def flax_forward(x, gamma, beta):
+        params = {"scale": gamma}
+        if beta is not None:
+            params["ln_bias"] = beta
+        return module.apply({"params": params}, x)
+
+    def forward_and_vjp(fn, x, gamma, beta, dz):
+        y, pullback = jax.vjp(fn, x, gamma, beta)
+        return y, pullback(dz)
+
+    expected = forward_and_vjp(reference, x, gamma, beta, dz)
+    for fn in (partial(layernorm, norm_type=norm_type, out_dtype=dtype), flax_forward):
+        run = partial(forward_and_vjp, fn)
+        actual = (jit(run) if jit_enabled else run)(x, gamma, beta, dz)
+        assert jax.tree.structure(actual) == jax.tree.structure(expected)
+        for value, ref in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+            assert value.dtype == ref.dtype
+            assert_allclose(value, ref)
+
+
 @pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
 @pytest.mark.parametrize("jit_enabled", [False, True])
 @pytest.mark.parametrize("out_dtype", [None, jnp.bfloat16])
 def test_norm_logical_dtype(norm_type, jit_enabled, out_dtype, monkeypatch):
     """The output has its requested dtype and VJP cotangents match each primal."""
-    # JAX disables CuTeDSL. Its native forward supports these mixed weights, and TE's
-    # backward supports FP32 input with BF16 weights when the output gradient is BF16.
+    # Exercise the native forward with both native and mixed-precision TE backward.
     use_te_bwd = out_dtype == jnp.bfloat16
     monkeypatch.setenv(
         "NVTE_JAX_CUSTOM_CALLS", f"NormFwdPrimitive=false,NormBwdPrimitive={use_te_bwd}"
@@ -491,13 +640,7 @@ def test_norm_ffi_output_dtype(norm_type, jit_enabled, out_dtype, monkeypatch):
 @pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
 def test_norm_cutedsl_odd_width_output_dtype(norm_type, monkeypatch):
     """Odd-width normalization returns FP32 values and BF16 cotangents through TE FFI."""
-    if os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND", "1") == "0":
-        pytest.skip("The CuTeDSL backend is disabled")
-    pytest.importorskip("tvm_ffi")
-    pytest.importorskip("cutlass")
-    sm = transformer_engine_jax.get_device_compute_capability(0)
-    if sm not in (80, 86, 89, 90, 120) and not 100 <= sm < 110:
-        pytest.skip("CuTeDSL normalization forward and backward are unavailable on this GPU")
+    _require_norm_cutedsl()
 
     monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "NormFwdPrimitive=true,NormBwdPrimitive=true")
     keys = jax.random.split(jax.random.PRNGKey(0), 4)
@@ -546,6 +689,34 @@ def test_norm_cutedsl_odd_width_output_dtype(norm_type, monkeypatch):
 def alternating_unit_norm_input(rows, dtype):
     units = jnp.array([1.0, -1.0], dtype=dtype)
     return jnp.broadcast_to(units, (rows, 64, 2)).reshape(rows, 128)
+
+
+@pytest.mark.parametrize("weight_precision", [False, True])
+def test_norm_zero_centered_gamma_precision(weight_precision, monkeypatch):
+    """The native forward and VJP round the gamma offset only on request."""
+    monkeypatch.setenv("NVTE_JAX_CUSTOM_CALLS", "false")
+    monkeypatch.delenv("NVTE_NORM_FWD_USE_CUDNN", raising=False)
+    if weight_precision:
+        monkeypatch.setenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE", "1")
+    else:
+        monkeypatch.delenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE", raising=False)
+    x = alternating_unit_norm_input(32, jnp.float32)
+    gamma = jnp.full((128,), 2**-9, jnp.bfloat16)
+    # Orthogonal to both the input and the constant vector, so dx = dz * scale.
+    dz = jnp.tile(jnp.array([1.0, 1.0, -1.0, -1.0], jnp.float32), (32, 32))
+
+    @jit
+    def run(x, gamma, dz):
+        def forward(x):
+            return layernorm(x, gamma, jnp.zeros_like(gamma), "layernorm", True, epsilon=0.0)
+
+        y, pullback = jax.vjp(forward, x)
+        return y, pullback(dz)[0]
+
+    y, dx = run(x, gamma, dz)
+    scale = 1.0 if weight_precision else 1.0 + 2**-9
+    np.testing.assert_array_equal(y, x * scale)
+    np.testing.assert_array_equal(dx, dz * scale)
 
 
 def make_fp8_current_quantizer(layout=QuantizeLayout.ROWWISE):
@@ -610,6 +781,7 @@ def test_norm_mxfp8_padded_scales(norm_type, layout, monkeypatch):
     ("custom_calls", "layout"),
     [
         ("NormFwdPrimitive=true", QuantizeLayout.ROWWISE),
+        ("NormFwdPrimitive=true,QuantizePrimitive=false", QuantizeLayout.ROWWISE),
         ("NormFwdPrimitive=true", QuantizeLayout.COLWISE),
         ("NormFwdPrimitive=false", QuantizeLayout.ROWWISE),
         ("false", QuantizeLayout.ROWWISE),
@@ -622,7 +794,7 @@ def test_norm_current_scaling_storage_dtype(norm_type, custom_calls, layout, mon
     # The second scaled magnitude is about 231.7 from FP32 and 232.75 from BF16,
     # on opposite sides of the E4M3 rounding midpoint 232.
     weights = jnp.array([1.0 + 5.0 / 4096, 2121.0 / 4096], dtype=jnp.float32)
-    gamma = jnp.zeros((128,), dtype=jnp.float32).at[:2].set(weights)
+    gamma = jnp.full((128,), 0.5, dtype=jnp.float32).at[:2].set(weights)
     beta = jnp.zeros_like(gamma) if norm_type == "layernorm" else None
 
     make_quantizer = partial(make_fp8_current_quantizer, layout)
@@ -636,11 +808,25 @@ def test_norm_current_scaling_storage_dtype(norm_type, custom_calls, layout, mon
     affine = x * gamma
     bf16 = quantize(affine.astype(jnp.bfloat16))
     fp32 = quantize(affine)
-    np.testing.assert_array_equal(out.data.astype(jnp.float32), bf16.data.astype(jnp.float32))
+    np.testing.assert_array_equal(out.data.view(jnp.uint8), bf16.data.view(jnp.uint8))
     bf16_probe = bf16.data[1, 0] if layout.is_colwise_only else bf16.data[0, 1]
     fp32_probe = fp32.data[1, 0] if layout.is_colwise_only else fp32.data[0, 1]
     assert float(bf16_probe) == -240.0
     assert float(fp32_probe) == -224.0
+
+
+@pytest.mark.skipif(not is_fp8_supported, reason=fp8_unsupported_reason)
+def test_current_scaling_supplied_zero_amax():
+    """A supplied zero amax selects unit scale even when the data is nonzero."""
+
+    @jit
+    def quantize(data, amax):
+        return make_fp8_current_quantizer().quantize(NoScaleTensor(data=data, amax=amax))
+
+    x = jnp.ones((32, 128), jnp.bfloat16)
+    out = quantize(x, jnp.zeros((1,), jnp.float32))
+    np.testing.assert_array_equal(out.scale_inv, [1.0])
+    np.testing.assert_array_equal(out.data.astype(jnp.float32), x.astype(jnp.float32))
 
 
 @pytest.mark.skipif(not is_fp8_supported, reason=fp8_unsupported_reason)
@@ -877,11 +1063,7 @@ class TestNorm:
 
         precise_comparison = True
 
-        if is_norm_zero_centered_gamma_in_weight_dtype(scaling_mode):
-            # Larger tolerances as our JAX implementation _jax_*norm uses the compute dtype float32
-            # for zero-centered gamma always
-            precise_comparison = False
-        elif scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING:
+        if scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING:
             # The stored 16-bit values can round differently across normalization kernels.
             precise_comparison = False
 

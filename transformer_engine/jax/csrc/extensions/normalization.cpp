@@ -22,16 +22,14 @@ pybind11::tuple GetNormForwardWorkspaceSizes(
   auto weight_shape = std::vector<size_t>{hidden_size};
   auto intermediates_shape = std::vector<size_t>{batch_size};
 
-  // empty tensor wrappers are okay just to get workspace size
-  auto input_tensor = TensorWrapper(nullptr, input_shape, in_dtype);
-  auto gamma_tensor = TensorWrapper(nullptr, weight_shape, w_dtype);
-  auto rsigma_tensor = TensorWrapper(nullptr, intermediates_shape, DType::kFloat32);
+  // Model XLA's aligned GPU buffers. The workspace query only inspects the descriptors.
+  alignas(16) float placeholder = 0;
+  auto input_tensor = TensorWrapper(&placeholder, input_shape, in_dtype);
+  auto gamma_tensor = TensorWrapper(&placeholder, weight_shape, w_dtype);
+  auto rsigma_tensor = TensorWrapper(&placeholder, intermediates_shape, DType::kFloat32);
 
   auto output_tensor = TensorWrapper(get_nvte_scaling_mode(scaling_mode));
-  output_tensor.set_rowwise_data(nullptr, out_dtype, input_shape);
-  // The common workspace query reads the descriptors and tests pointer presence and alignment.
-  // It does not access output data or scaling metadata.
-  alignas(16) float placeholder = 0;
+  output_tensor.set_rowwise_data(&placeholder, out_dtype, input_shape);
   const std::vector<size_t> one{1};
   const auto scale_shape = [](const std::vector<size_t> &shape) {
     return std::vector<size_t>{transformer_engine::product(shape, 0, shape.size() - 1),
@@ -48,7 +46,7 @@ pybind11::tuple GetNormForwardWorkspaceSizes(
                                         scale_shape(rowwise_scale_shape));
   }
   if (is_quantize_2x2x(quantize_layout)) {
-    output_tensor.set_columnwise_data(nullptr, out_dtype, input_shape);
+    output_tensor.set_columnwise_data(&placeholder, out_dtype, input_shape);
     output_tensor.set_columnwise_scale_inv(&placeholder, scale_dtype,
                                            scale_shape(columnwise_scale_shape));
   }
@@ -56,16 +54,19 @@ pybind11::tuple GetNormForwardWorkspaceSizes(
   // dummy tensor wrappers that will carry workspace size info later
   TensorWrapper dummy_work_tensor;
   auto num_sm = cudaDevicePropertiesManager::Instance().GetMultiProcessorCount() - sm_margin;
+  // A cache miss can call back into Python while holding the CuTeDSL cache lock.
   if (norm_type == NVTE_Norm_Type::LayerNorm) {
-    auto beta_tensor = TensorWrapper(nullptr, weight_shape, w_dtype);
-    auto mu_tensor = TensorWrapper(nullptr, intermediates_shape, DType::kFloat32);
+    auto beta_tensor = TensorWrapper(&placeholder, weight_shape, w_dtype);
+    auto mu_tensor = TensorWrapper(&placeholder, intermediates_shape, DType::kFloat32);
 
+    pybind11::gil_scoped_release release;
     nvte_layernorm_fwd_v2(input_tensor.data(), gamma_tensor.data(), beta_tensor.data(), epsilon,
                           output_tensor.data(), mu_tensor.data(), rsigma_tensor.data(),
                           dummy_work_tensor.data(), num_sm, zero_centered_gamma, nullptr, nullptr);
   } else {
     NVTE_CHECK(scaling_mode != JAXX_Scaling_Mode::DELAYED_TENSOR_SCALING || !zero_centered_gamma,
                "rmsnorm doesn't support zero_centered_gamma.");
+    pybind11::gil_scoped_release release;
     nvte_rmsnorm_fwd_v2(input_tensor.data(), gamma_tensor.data(), epsilon, output_tensor.data(),
                         rsigma_tensor.data(), dummy_work_tensor.data(), num_sm, zero_centered_gamma,
                         nullptr, nullptr);
@@ -252,22 +253,24 @@ pybind11::tuple GetNormBackwardWorkspaceSizes(size_t batch_size, size_t hidden_s
   auto intermediates_shape = std::vector<size_t>{batch_size};
   auto intermediates_dtype = DType::kFloat32;
 
-  // empty tensor wrappers are okay just to get workspace size
-  auto dz_tensor = TensorWrapper(nullptr, input_shape, dz_dtype);
-  auto rsigma_tensor = TensorWrapper(nullptr, intermediates_shape, intermediates_dtype);
-  auto x_tensor = TensorWrapper(nullptr, input_shape, in_dtype);
-  auto gamma_tensor = TensorWrapper(nullptr, weight_shape, w_dtype);
-  auto xgrad_tensor = TensorWrapper(nullptr, input_shape, in_dtype);
-  auto wgrad_tensor = TensorWrapper(nullptr, weight_shape, w_dtype);
+  // Model XLA's aligned GPU buffers. The workspace query only inspects the descriptors.
+  alignas(16) float placeholder = 0;
+  auto dz_tensor = TensorWrapper(&placeholder, input_shape, dz_dtype);
+  auto rsigma_tensor = TensorWrapper(&placeholder, intermediates_shape, intermediates_dtype);
+  auto x_tensor = TensorWrapper(&placeholder, input_shape, in_dtype);
+  auto gamma_tensor = TensorWrapper(&placeholder, weight_shape, w_dtype);
+  auto xgrad_tensor = TensorWrapper(&placeholder, input_shape, in_dtype);
+  auto wgrad_tensor = TensorWrapper(&placeholder, weight_shape, w_dtype);
 
   // dummy tensor wrappers that will carry workspace size info later
   TensorWrapper dummy_work_tensor;
   auto num_sm = cudaDevicePropertiesManager::Instance().GetMultiProcessorCount() - sm_margin;
 
   if (norm_type == NVTE_Norm_Type::LayerNorm) {
-    auto mu_tensor = TensorWrapper(nullptr, intermediates_shape, intermediates_dtype);
-    auto dbeta_tensor = TensorWrapper(nullptr, weight_shape, w_dtype);
+    auto mu_tensor = TensorWrapper(&placeholder, intermediates_shape, intermediates_dtype);
+    auto dbeta_tensor = TensorWrapper(&placeholder, weight_shape, w_dtype);
 
+    pybind11::gil_scoped_release release;
     nvte_layernorm_bwd(dz_tensor.data(), x_tensor.data(), mu_tensor.data(), rsigma_tensor.data(),
                        gamma_tensor.data(), xgrad_tensor.data(), wgrad_tensor.data(),
                        dbeta_tensor.data(), dummy_work_tensor.data(), num_sm, zero_centered_gamma,
@@ -275,6 +278,7 @@ pybind11::tuple GetNormBackwardWorkspaceSizes(size_t batch_size, size_t hidden_s
 
   } else {
     NVTE_CHECK(!zero_centered_gamma, "rmsnorm doesn't support zero_centered_gamma.");
+    pybind11::gil_scoped_release release;
     nvte_rmsnorm_bwd(dz_tensor.data(), x_tensor.data(), rsigma_tensor.data(), gamma_tensor.data(),
                      xgrad_tensor.data(), wgrad_tensor.data(), dummy_work_tensor.data(), num_sm,
                      zero_centered_gamma, nullptr);

@@ -77,8 +77,11 @@ pybind11::tuple GetDBiasQuantizeWorkspaceSizes(size_t batch_size, size_t hidden_
 
   TensorWrapper dummy_workspace;
 
-  nvte_quantize_dbias(input_tensor.data(), output_tensor.data(), dbias_tensor.data(),
-                      dummy_workspace.data(), nullptr);
+  {
+    pybind11::gil_scoped_release release;
+    nvte_quantize_dbias(input_tensor.data(), output_tensor.data(), dbias_tensor.data(),
+                        dummy_workspace.data(), nullptr);
+  }
 
   auto work_shape = MakeShapeVector(dummy_workspace.shape());
   return pybind11::make_tuple(std::make_pair(work_shape, dummy_workspace.dtype()));

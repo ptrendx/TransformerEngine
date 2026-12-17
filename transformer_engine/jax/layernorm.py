@@ -52,7 +52,7 @@ def layernorm(
         gamma: Per-feature scale.
         beta: Per-feature shift for LayerNorm.
         norm_type: Either "layernorm" or "rmsnorm".
-        zero_centered_gamma: Use 1 + gamma as the scale.
+        zero_centered_gamma: Use 1 + gamma as the scale. RMSNorm requires False.
         epsilon: Constant added before taking the reciprocal square root.
         quantizer: Optional output quantizer.
         out_dtype: FP32, FP16 or BF16. Defaults to the input dtype.

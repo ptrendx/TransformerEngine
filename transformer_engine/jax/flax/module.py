@@ -106,9 +106,8 @@ def _create_layernorm_parameters(
         assert norm_type == "rmsnorm"
         bias = None
 
-    # JAX custom calls currently run without CuTeDSL. A Flax normalization uses
-    # the input dtype as the output dtype, so its output gradient has that dtype
-    # too. The compiled backward needs the gradient and weight dtypes to match.
+    # Preserve the legacy parameter cast for custom calls without an explicit output
+    # dtype. Some backward kernels require matching weight and output gradient dtypes.
     if (
         legacy_compute_dtype is not None
         and scale.dtype != legacy_compute_dtype

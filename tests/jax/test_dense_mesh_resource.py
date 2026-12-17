@@ -247,9 +247,12 @@ def test_tuple_global_fsdp_forward_and_vjp(operation, weight_axes):
 
 @pytest.mark.parametrize("operation", ["layernorm_dense", "layernorm_mlp"])
 def test_fused_dense_override_parameter_gradients(operation):
-    if jax.process_count() != 4 or jax.local_device_count() != 1:
-        pytest.skip("Requires four processes with one GPU each; see multi_process_launch.sh")
-    mesh = Mesh(np.array(jax.devices()).reshape(2, 2), ("fsdp", "expert"))
+    if not (
+        (jax.process_count() == 1 and jax.local_device_count() >= 4)
+        or (jax.process_count() == 4 and jax.local_device_count() == 1)
+    ):
+        pytest.skip("Requires four local GPUs or four processes with one GPU each")
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("fsdp", "expert"))
     axes = ("fsdp", "expert")
     resource = MeshResource(fsdp_resource=axes)
     x = jax.random.normal(jax.random.key(0), (128, 128))

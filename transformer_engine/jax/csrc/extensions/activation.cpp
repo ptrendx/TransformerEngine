@@ -253,8 +253,11 @@ pybind11::tuple GetDActDBiasQuantizeWorkspaceSizes(size_t batch_size, size_t hid
 
   TensorWrapper dummy_workspace;
   // For now, all dbias_dact(-s) have the same workspace size
-  nvte_quantize_dbias_dgelu(input_tensor.data(), dact_input_tensor.data(), output_tensor.data(),
-                            dbias_tensor.data(), dummy_workspace.data(), nullptr);
+  {
+    pybind11::gil_scoped_release release;
+    nvte_quantize_dbias_dgelu(input_tensor.data(), dact_input_tensor.data(), output_tensor.data(),
+                              dbias_tensor.data(), dummy_workspace.data(), nullptr);
+  }
 
   auto work_shape = MakeShapeVector(dummy_workspace.shape());
   return pybind11::make_tuple(std::make_pair(work_shape, dummy_workspace.dtype()));
