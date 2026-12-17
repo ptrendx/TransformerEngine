@@ -137,7 +137,7 @@ class Quantizer {
   /*! @brief Buffers that a quantization config refers to */
   struct QuantizationConfigBuffers {
     at::Tensor rng_state;
-    TensorWrapper rng_state_nvte;
+    std::optional<TensorWrapper> rng_state_nvte;
   };
 
   /*! @brief Set the options of the quantization in a config for nvte_quantize, which

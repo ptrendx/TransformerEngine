@@ -999,8 +999,8 @@ void Float8CurrentScalingQuantizer::quantize_impl(const TensorWrapper& input, Te
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  quant_config.set_force_pow_2_scales(force_pow_2_scales);
-  quant_config.set_amax_epsilon(amax_epsilon);
+  QuantizationConfigBuffers buffers;
+  get_quantization_config(quant_config, buffers);
 
   // Compute amax
   if (compute_amax) {
@@ -1434,8 +1434,8 @@ void Float8BlockQuantizer::quantize(const TensorWrapper& input, TensorWrapper& o
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  quant_config.set_force_pow_2_scales(force_pow_2_scales);
-  quant_config.set_amax_epsilon(amax_epsilon);
+  QuantizationConfigBuffers buffers;
+  get_quantization_config(quant_config, buffers);
   NVTE_SCOPED_GIL_RELEASE(
       { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
@@ -1847,9 +1847,8 @@ void MXFP8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  if (this->with_2d_quantization) {
-    quant_config.set_mxfp8_2d_quantization(true);
-  }
+  QuantizationConfigBuffers buffers;
+  get_quantization_config(quant_config, buffers);
   NVTE_SCOPED_GIL_RELEASE(
       { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
@@ -2660,16 +2659,9 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
   auto stream = at::cuda::getCurrentCUDAStream();
 
   QuantizationConfigWrapper quant_config;
-  QuantizationConfigWrapper quant_config_columnwise;
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
-    quant_config_columnwise.set_noop_tensor(noop_flag->data());
   }
-  quant_config.set_nvfp4_2d_quantization(this->with_2d_quantization);
-  quant_config.set_stochastic_rounding(this->stochastic_rounding);
-  quant_config.set_nvfp4_4over6_mode(this->nvfp4_4over6_mode);
-  quant_config_columnwise.set_nvfp4_4over6_mode(this->nvfp4_4over6_mode);
-
   if (this->nvfp4_4over6_mode != kNVTENVFP44Over6Disabled) {
     NVTE_CHECK(!this->with_rht, "NVFP4 4over6 quantization does not support RHT.");
     NVTE_CHECK(!this->stochastic_rounding,
@@ -2694,48 +2686,18 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
       !row_scaled_nvfp4 && input.dtype() == DType::kBFloat16 &&
       NVFP4Quantizer::is_eligible_for_rht_cast_fusion(convertShape(input.shape()));
 
-  // Stochastic rounding
-  // When both rowwise and columnwise quantization are used with RHT,
-  // we need separate RNG states for each to ensure they use different random numbers.
-  // TensorWrapper does not own storage; retain both RNG buffers through dispatch.
-  at::Tensor rng_state;
-  at::Tensor rng_state_columnwise;
-  TensorWrapper te_rng_state;
-  TensorWrapper te_rng_state_columnwise;
+  QuantizationConfigBuffers buffers;
+  get_quantization_config(quant_config, buffers);
 
-  // Only need a separate rng state when:
-  // 1. Stochastic rounding is enabled
-  // 2. RHT is enabled
-  // 3. Columnwise usage is enabled
-  // 4. Rowwise and columnwise quantization are not fused,
-  //    because within a single kernel we can generate two different random numbers for rowwise and columnwise
-  const bool need_separate_columnwise_rng = this->stochastic_rounding && this->with_rht &&
-                                            this->columnwise_usage &&
-                                            (!eligible_for_rht_cast_fusion);
-
-  if (this->stochastic_rounding) {
-    const size_t rng_elts_per_thread = 1024;  // Wild guess, probably can be tightened
-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
-        std::nullopt, at::cuda::detail::getDefaultCUDAGenerator());
-    auto opts = at::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA);
-
-    // Generate RNG state for rowwise quantization
-    at::PhiloxCudaState philox_args = init_philox_state(gen, rng_elts_per_thread);
-    rng_state = torch::empty({2}, opts);
-    philox_unpack(philox_args, static_cast<int64_t*>(rng_state.data_ptr()));
-    te_rng_state = makeTransformerEngineTensor(rng_state);
-    quant_config.set_rng_state(te_rng_state.data());
-
-    // Generate separate RNG state for columnwise quantization
-    if (need_separate_columnwise_rng) {
-      at::PhiloxCudaState philox_args_columnwise = init_philox_state(gen, rng_elts_per_thread);
-      rng_state_columnwise = torch::empty({2}, opts);
-      philox_unpack(philox_args_columnwise, static_cast<int64_t*>(rng_state_columnwise.data_ptr()));
-      te_rng_state_columnwise = makeTransformerEngineTensor(rng_state_columnwise);
-      quant_config_columnwise.set_stochastic_rounding(true);
-      quant_config_columnwise.set_rng_state(te_rng_state_columnwise.data());
-      quant_config_columnwise.set_nvfp4_2d_quantization(this->with_2d_quantization);
+  // Unfused RHT launches the two orientations separately and needs independent Philox draws.
+  QuantizationConfigBuffers column_buffers;
+  std::optional<QuantizationConfigWrapper> column_config;
+  if (stochastic_rounding && with_rht && columnwise_usage && !eligible_for_rht_cast_fusion) {
+    column_config.emplace();
+    if (noop_flag) {
+      column_config->set_noop_tensor(noop_flag->data());
     }
+    get_quantization_config(*column_config, column_buffers);
   }
 
   // Compute amax.
@@ -2776,26 +2738,6 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
   }
   reduce_amaxes();
 
-  // Fast math toggle: RHT transform can be accelerated
-  // What math is accelerated? Only the high precision math, so numerical impact is minimal
-  // 1. replace 1 / x by reciprocal_approximate_ftz(x)
-  // 2. when RHT cast fusion is available, fusion allows cast to be performed on FP32 data,
-  //    this will essentially remove a round trip between FP32 to BF16 then FP32
-  // NVFP4 4over6 candidate error math is controlled separately by
-  // NVTE_NVFP4_4OVER6_ERR_USE_FAST_MATH.
-  const auto use_fast_math = transformer_engine::getenv<bool>("NVTE_USE_FAST_MATH");
-  if (use_fast_math && this->nvfp4_4over6_mode == kNVTENVFP44Over6Disabled) {
-    quant_config.set_use_fast_math(true);
-    quant_config_columnwise.set_use_fast_math(true);
-  }
-
-  const auto use_4over6_err_use_fast_math =
-      transformer_engine::getenv<bool>("NVTE_NVFP4_4OVER6_ERR_USE_FAST_MATH");
-  if (use_4over6_err_use_fast_math) {
-    quant_config.set_nvfp4_4over6_err_use_fast_math(true);
-    quant_config_columnwise.set_nvfp4_4over6_err_use_fast_math(true);
-  }
-
   if (this->with_rht) {
     if (eligible_for_rht_cast_fusion) {
       // fusion kernel requires passing in RHT matrix directly for maximum performance
@@ -2810,11 +2752,7 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
                                               rht_matrix_nvte.data(), quant_config, stream);
       });
     } else {
-      // Use separate RNG state for columnwise to ensure different random numbers than rowwise
-      // This is only necessary because it's the unfused path where rowwise and columnwise
-      // are separate kernel launches
-      auto& columnwise_quant_config_to_use =
-          need_separate_columnwise_rng ? quant_config_columnwise : quant_config;
+      auto& columnwise_config = column_config ? *column_config : quant_config;
       // unfused path also needs memory allocation for intermediate buffer for RHT output
       at::Tensor rht_output_t;  // The RHT(x_t) output, in columnwise layout
       // This wrapper is going to be passed as input to the quantization kernel.
@@ -2826,7 +2764,7 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
       rht_output_t_cpp.set_rowwise_data(rht_output_t.data_ptr(), input.dtype(),
                                         std::vector<size_t>{cols, rows});
       this->quantize_with_rht_unfused_helper(input, kernel_out, rht_output_t_cpp, quant_config,
-                                             columnwise_quant_config_to_use, stream);
+                                             columnwise_config, stream);
     }
   } else {
     NVTE_SCOPED_GIL_RELEASE(
@@ -2857,7 +2795,7 @@ void NVFP4Quantizer::get_quantization_config(QuantizationConfigWrapper& config,
     buffers.rng_state = torch::empty({2}, opts);
     philox_unpack(philox_args, static_cast<int64_t*>(buffers.rng_state.data_ptr()));
     buffers.rng_state_nvte = makeTransformerEngineTensor(buffers.rng_state);
-    config.set_rng_state(buffers.rng_state_nvte.data());
+    config.set_rng_state(buffers.rng_state_nvte->data());
   }
   if (this->nvfp4_4over6_mode == kNVTENVFP44Over6Disabled) {
     if (transformer_engine::getenv<bool>("NVTE_USE_FAST_MATH")) {
