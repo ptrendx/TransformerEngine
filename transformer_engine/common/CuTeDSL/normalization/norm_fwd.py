@@ -448,9 +448,8 @@ class NormFwdKernel(
         self.VECS_PER_LANE = self.VECS_PER_ROW // WARP
         if self.ROWS_PER_WARP * self.VECS_PER_LANE * VEC * cfg.INPUT_BYTES > INPUT_BYTES_PER_THREAD:
             raise ValueError(f"tile {tile} loads too many input bytes per thread")
-        # Quantization (phase 2): thread t takes the vector column t % VECS_PER_ROW of the
-        # ROWS_PER_GROUP rows of row group t // VECS_PER_ROW; the column amaxes of the GROUPS
-        # groups are combined in shared memory.
+        # Quantization (phase 2): one thread per vector column and row group.
+        # Combine the column amaxes across groups in shared memory or within a warp.
         if self.THREADS % self.VECS_PER_ROW != 0:
             raise ValueError(f"tile {tile} has fewer threads than vectors in a row")
         self.GROUPS = self.THREADS // self.VECS_PER_ROW
@@ -472,6 +471,18 @@ class NormFwdKernel(
         self.WARP_STATS = self.sm_arch == 107 and not self.LN and k > 1
         # Smaller tiles can lose occupancy when X stays live across the row reductions.
         self.OVERLAP_TILE_STORES = self.WARP_STATS and cols == 1024
+        # Two half-warps can cover both row groups of a full dual MXFP8 tile.
+        self.WARP_AMAX = (
+            self.OVERLAP_TILE_STORES
+            and w == 8
+            and 4 <= k <= 8
+            and self.IS_BF16
+            and cfg.WTYPE is cutlass.BFloat16
+            and cfg.OTYPE is cutlass.Float8E4M3FN
+            and cfg.ROWWISE
+            and cfg.COLWISE
+            and not (self.TAIL or self.ROW_LOOP or cfg.ZERO_CENTERED_GAMMA or cfg.WITH_AMAX)
+        )
         self.PARTIAL = self.TAIL
         self.COL_MASK = self.TAIL
         self.STREAM = False
@@ -626,18 +637,30 @@ class NormFwdKernel(
             self._launch(tensors, stream, num_blocks, Int32(0), True, False)
         else:
             if full_blocks > 0:
-                # Checking each cluster on the device slows down this kernel.
-                # Select the unguarded permutation only for whole groups.
-                args = (tensors, stream, full_blocks, Int32(0), False, False)
-                if cutlass.const_expr(self.INTERLEAVE_TILES > 0):
-                    if full_blocks % ((128 // self.ROWS) * self.INTERLEAVE_TILES) == 0:
-                        self._launch(*args, interleave=True)
+                args = (tensors, stream, full_blocks)
+                if cutlass.const_expr(self.WARP_AMAX):
+                    # Pair loads for at least 48 Mi elements. Compare rows to avoid M*N overflow.
+                    if M >= (48 * 2**20 + self.cfg.N - 1) // self.cfg.N:
+                        self._launch_full_tiles(*args, True)
                     else:
-                        self._launch(*args)
+                        self._launch_full_tiles(*args, False)
                 else:
-                    self._launch(*args)
+                    self._launch_full_tiles(*args, False)
             if full_blocks < num_blocks:
                 self._launch(tensors, stream, num_blocks - full_blocks, full_blocks, True, False)
+
+    @cute.jit
+    def _launch_full_tiles(self, tensors, stream, full_blocks, paired: cutlass.Constexpr[bool]):
+        # Checking each cluster on the device slows down this kernel.
+        # Select the unguarded permutation only for whole groups.
+        args = (tensors, stream, full_blocks, Int32(0), False, False)
+        if cutlass.const_expr(self.INTERLEAVE_TILES > 0):
+            if full_blocks % ((128 // self.ROWS) * self.INTERLEAVE_TILES) == 0:
+                self._launch(*args, interleave=True, paired=paired)
+            else:
+                self._launch(*args, paired=paired)
+        else:
+            self._launch(*args, paired=paired)
 
     @cute.jit
     def _launch_blocks(self, tensors, stream, M, num_blocks):
@@ -679,6 +702,7 @@ class NormFwdKernel(
         second: bool,
         stage_gamma: bool = False,
         interleave: bool = False,
+        paired: bool = False,
     ):
         """Launch the kernel (the second kernel of a two-pass format if second) for grid_x row
         blocks from first_block, compiled with row masks if masked."""
@@ -709,6 +733,7 @@ class NormFwdKernel(
                 first_block,
                 masked,
                 interleave,
+                paired,
             ).launch(**config, smem=self.SMEM_BYTES)
         elif self.TWO_PASS and second:
             self.quantize_kernel(

@@ -84,6 +84,7 @@ class NormFwdMxfp8TileKernel:
         first_block: Int32,
         masked: cutlass.Constexpr[bool],
         interleave: cutlass.Constexpr[bool],
+        paired: cutlass.Constexpr[bool],
     ):
         """MXFP8 output with column-wise data (row blocks as in kernel). The CTA reads its
         columns of the 32-row block once, into registers, computes the row sums from them and
@@ -97,13 +98,13 @@ class NormFwdMxfp8TileKernel:
         if cutlass.const_expr(self.ROW_LOOP):
             gdim, _, _ = cute.arch.grid_dim()
             for blk in cutlass.range(bidx, self._num_blocks(M), gdim):
-                self._tile_rows(blk, *args, masked)
+                self._tile_rows(blk, *args, masked, paired)
                 self._end_tile_block()
         else:
             blk = self._block(first_block, bidx, masked)
             if cutlass.const_expr(interleave):
                 blk = self._interleave_cta_rows(blk)
-            self._tile_rows(blk, *args, masked)
+            self._tile_rows(blk, *args, masked, paired)
             self._end_tile_block()
 
     @cute.jit
@@ -131,6 +132,7 @@ class NormFwdMxfp8TileKernel:
         epsilon,
         smem,
         masked: cutlass.Constexpr[bool],
+        paired: cutlass.Constexpr[bool],
     ):
         M = mX.shape[0]
         sX, sAmax, sStats, sPart = smem
@@ -141,28 +143,45 @@ class NormFwdMxfp8TileKernel:
         tX = self._rows_tile(mX, blk)
         col_base = rank * self.CTA_COLS
 
-        # The thread's vector column and row group in phase 2; its gamma and beta are loaded
-        # first, so that phase 2 does not wait for another round trip to memory.
-        vcol = tidx % self.VECS_PER_ROW
-        group = tidx // self.VECS_PER_ROW
+        warp_amax = cutlass.const_expr(self.WARP_AMAX and not masked)
+        if cutlass.const_expr(warp_amax):
+            # The two half-warps cover the same columns in different row groups.
+            vcol = warp * 16 + lane % 16
+            group = lane // 16
+        else:
+            vcol = tidx % self.VECS_PER_ROW
+            group = tidx // self.VECS_PER_ROW
         in_row = self._in_row(col_base + vcol * VEC)
-        g = self._load_gamma(mGamma, col_base + vcol * VEC, in_row)
+        g = None
+        if cutlass.const_expr(not paired):
+            g = self._load_gamma(mGamma, col_base + vcol * VEC, in_row)
         b = self._load_beta(mBeta, col_base + vcol * VEC, in_row)
 
-        # Phase 1: the warp's rows, loaded into registers, summed and stored in shared memory.
+        # Phase 1. Prefetch the second pair of rows while loading the first,
+        # with one lane per 128-byte cache line.
         lrows = [warp * self.ROWS_PER_WARP + i for i in range(self.ROWS_PER_WARP)]
+        if cutlass.const_expr(paired):
+            line_row = lrows[2] + lane // 16
+            line_col = col_base + (lane % 16) * 64
+            src = cute.local_tile(tX, (1, VEC), (line_row, line_col // VEC))
+            cute.arch.inline_ptx(
+                "prefetch.global.L1 [{$r0}];", read_only_args=[src.iterator.toint()]
+            )
+
+        batch = 2 if cutlass.const_expr(paired) else self.ROWS_PER_WARP
         xs = []
-        for i in cutlass.range_constexpr(self.ROWS_PER_WARP):
-            xr = []
-            for q in cutlass.range_constexpr(self.VECS_PER_LANE):
-                col = col_base + (q * WARP + lane) * VEC
-                row = blk * self.ROWS + lrows[i]
-                xr.append(self._load_vector(tX, lrows[i], row, col, M, masked))
-            xs.append(xr)
         pivots = [None] * self.ROWS_PER_WARP
         sums1 = []
         sums2 = []
         for i in cutlass.range_constexpr(self.ROWS_PER_WARP):
+            if cutlass.const_expr(i % batch == 0):
+                for j in cutlass.range_constexpr(i, i + batch):
+                    xr = []
+                    for q in cutlass.range_constexpr(self.VECS_PER_LANE):
+                        col = col_base + (q * WARP + lane) * VEC
+                        row = blk * self.ROWS + lrows[j]
+                        xr.append(self._load_vector(tX, lrows[j], row, col, M, masked))
+                    xs.append(xr)
             if cutlass.const_expr(self.LN):
                 # The pivot: the mean of the row's first 8 values (0 for rows past M).
                 frag = cute.make_rmem_tensor(cute.make_layout((1, VEC)), dtype=self.cfg.ITYPE)
@@ -186,13 +205,32 @@ class NormFwdMxfp8TileKernel:
                             s2 = fma_f32x2(d, d, s2)
                 sums1.append(sum_f32x2(s1))
                 sums2.append(sum_f32x2(s2))
+            elif cutlass.const_expr(paired):
+                # Compute both independent sums before branching on overflow.
+                if cutlass.const_expr(i % 2 == 0):
+                    sum0 = self._sum_of_squares(xs[i], 1.0)
+                    sum1 = self._sum_of_squares(xs[i + 1], 1.0)
+                    inf0, inf1 = flag_if_inf(sum0), flag_if_inf(sum1)
+                    scaled0 = sum0 * Float32(self.SSQ_SCALE)
+                    scaled1 = sum1 * Float32(self.SSQ_SCALE)
+                    if (inf0 | inf1) != Int32(0):
+                        if inf0 != Int32(0):
+                            scaled0 = self._sum_of_squares(xs[i], self.SSQ_SCALE)
+                        if inf1 != Int32(0):
+                            scaled1 = self._sum_of_squares(xs[i + 1], self.SSQ_SCALE)
+                    sums1.append(scaled0)
+                    sums1.append(scaled1)
             else:
                 plain = self._sum_of_squares(xs[i], 1.0)
                 scaled = plain * Float32(self.SSQ_SCALE)
                 if flag_if_inf(plain) != Int32(0):
                     scaled = self._sum_of_squares(xs[i], self.SSQ_SCALE)
                 sums1.append(scaled)
-            if cutlass.const_expr(not self.OVERLAP_TILE_STORES):
+            # Release the first pair before loading the second.
+            if cutlass.const_expr(paired and i == 1):
+                for j in cutlass.range_constexpr(2):
+                    self._stage_tile_row(sX, lrows[j], lane, xs[j])
+            elif cutlass.const_expr(not self.OVERLAP_TILE_STORES):
                 self._stage_tile_row(sX, lrows[i], lane, xs[i])
         stat_sums = [sums1, sums2] if cutlass.const_expr(self.LN) else [sums1]
         for t in cutlass.range_constexpr(len(stat_sums)):
@@ -210,9 +248,11 @@ class NormFwdMxfp8TileKernel:
                     for i in cutlass.range_constexpr(self.ROWS_PER_WARP):
                         sPart[t * self.ROWS + lrows[i]] = stat_sums[t][i]
             cute.arch.cluster_arrive()
+            if cutlass.const_expr(paired):
+                g = self._load_gamma(mGamma, col_base + vcol * VEC, in_row)
             if cutlass.const_expr(self.OVERLAP_TILE_STORES):
                 # Stage the input for quantization while the cluster barrier completes.
-                for i in cutlass.range_constexpr(self.ROWS_PER_WARP):
+                for i in cutlass.range_constexpr(self.ROWS_PER_WARP - batch, self.ROWS_PER_WARP):
                     self._stage_tile_row(sX, lrows[i], lane, xs[i])
             cute.arch.cluster_wait()
             # One warp can read all 32 partial sums from a rank with consecutive lanes.
@@ -259,7 +299,6 @@ class NormFwdMxfp8TileKernel:
             row = blk * self.ROWS + lrow
             y = self._tile_normalized(sX, sStats, lrow, vcol, g, b)
             row_ok = self._row_ok(row, M, masked)
-            # (The row is the same for the lanes of a warp.)
             if row_ok:
                 for e in cutlass.range_constexpr(VEC):
                     col_amax[e] = cute.arch.fmax(col_amax[e], fabs_f32(y[e]))
@@ -271,7 +310,11 @@ class NormFwdMxfp8TileKernel:
                 if vcol % 4 == 0:
                     self._store_scale(mSRow, row, col // MXFP8_BLOCK, e8m0, row_ok, col, in_row)
         amaxes = [col_amax[e] for e in range(VEC)]
-        if cutlass.const_expr(self.GROUPS > 1):
+        if cutlass.const_expr(warp_amax):
+            for e in cutlass.range_constexpr(VEC):
+                a = amaxes[e]
+                amaxes[e] = cute.arch.fmax(a, cute.arch.shuffle_sync_bfly(a, offset=16))
+        elif cutlass.const_expr(self.GROUPS > 1):
             # Combine the column amaxes of the row groups.
             for e in cutlass.range_constexpr(VEC):
                 sAmax[group, vcol * VEC + e] = amaxes[e]
@@ -282,6 +325,15 @@ class NormFwdMxfp8TileKernel:
                     a = cute.arch.fmax(a, sAmax[h, vcol * VEC + e])
                 amaxes[e] = a
         e8m0s, mults = self._mxfp8_column_scales(amaxes, col)
+        if cutlass.const_expr(paired):
+            # The two half-warps share the eight scale stores per vector.
+            for e in cutlass.range_constexpr(VEC // 2):
+                sf = e8m0s[e]
+                if group == 1:
+                    sf = e8m0s[e + VEC // 2]
+                self._store_scale(mSCol, blk, col + group * (VEC // 2) + e, sf, True, col, in_row)
+        elif cutlass.const_expr(warp_amax):
+            self._store_tile_scales(mSCol, blk, col, group, e8m0s, in_row, M, masked)
         unroll = 4 if cutlass.const_expr(self.WARP_STATS) else 2
         for i in cutlass.range(self.ROWS_PER_GROUP, unroll=unroll):
             lrow = lrow0 + i
@@ -290,9 +342,15 @@ class NormFwdMxfp8TileKernel:
             if self._row_ok(blk * self.ROWS + lrow, M, masked):
                 if in_row:
                     self._store_u32s(tZCol, words, lrow, col // 4)
+        if cutlass.const_expr(not warp_amax):
+            self._store_tile_scales(mSCol, blk, col, group, e8m0s, in_row, M, masked)
+
+    @cute.jit
+    def _store_tile_scales(
+        self, mSCol, blk, col, group, e8m0s, in_row, M, masked: cutlass.Constexpr[bool]
+    ):
         if group == 0:
-            # The scales of the block (a partial block of rows at the end of the tensor has the
-            # scales of its rows).
+            # A partial block has the scales of its valid rows.
             row_ok = self._row_ok(blk * self.ROWS, M, masked)
             for e in cutlass.range_constexpr(VEC):
                 self._store_scale(mSCol, blk, col + e, e8m0s[e], row_ok, col, in_row)

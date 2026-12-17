@@ -636,26 +636,33 @@ def test_rubin_rmsnorm_mxfp8_varied_rows(cols):
 
 
 @pytest.mark.parametrize(
-    "norm,cols,rows,rowwise,colwise,margin",
+    "norm,cols,rows,rowwise,colwise,margin,swizzled",
     [
-        ("layernorm", 7168, 4096, True, False, 0),
-        ("rmsnorm", 4096, 8192, True, False, 12),
-        ("rmsnorm", 4096, 4096, True, True, 0),
-        ("rmsnorm", 4096, 4096, False, True, 0),
+        ("layernorm", 7168, 4096, True, False, 0, True),
+        ("rmsnorm", 4096, 8192, True, False, 12, True),
+        ("rmsnorm", 4096, 4096, True, True, 0, True),
+        ("rmsnorm", 4096, 4096, False, True, 0, True),
+        # Cross the 48 Mi element threshold for pairing dual MXFP8 tile loads.
+        ("rmsnorm", 6144, 8192, True, True, 0, True),
+        ("rmsnorm", 6144, 8192, True, True, 0, False),
     ],
 )
-def test_rubin_mxfp8_interleaved_rows(norm, cols, rows, rowwise, colwise, margin):
+def test_rubin_mxfp8_interleaved_rows(norm, cols, rows, rowwise, colwise, margin, swizzled):
     """Reuse one width across complete swizzle groups, padding and a partial row pair."""
     if torch.cuda.get_device_capability() != (10, 7) or not cutedsl_enabled:
         pytest.skip("Requires CuTeDSL normalization on SM107")
     quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=colwise)
-    quantizer.optimize_for_gemm = True
-    delta = 32 if colwise else 1
+    quantizer.optimize_for_gemm = swizzled
+    # Compact layouts leave scale padding undefined. Compare complete scale tiles.
+    delta = (32 if swizzled else 128) if colwise else 1
     # Opposite signs give exact zero means. Powers of two give exact inverse RMS
     # while varying both the saved statistics and the payload across rows.
     signs = torch.randint(2, (rows + delta, cols // 2), dtype=torch.int8, device="cuda") * 2 - 1
     units = torch.stack((signs, -signs), dim=-1).flatten(1).bfloat16()
     scale = torch.exp2(torch.arange(rows + delta, device="cuda", dtype=torch.float32) % 3)
+    if rowwise and colwise:
+        # Overflow the unscaled sum of squares in either row of a pair.
+        scale[0] = scale[3] = 2.0**62
     x = units * scale.bfloat16()[:, None]
     gamma = torch.linspace(0.5, 1.7, cols, device="cuda", dtype=x.dtype)
     beta = torch.zeros_like(gamma) if norm == "layernorm" else None
