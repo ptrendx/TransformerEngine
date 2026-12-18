@@ -28,6 +28,7 @@ from transformer_engine.common.CuTeDSL.normalization.norm_fwd_common import (
     div_rn,
     rcp_rn,
     e4m3_bits_to_f32,
+    round_ue5m3_scale,
     mul_cvt_f32x8_to_e2m1x8,
     warp_max_f32,
 )
@@ -221,10 +222,13 @@ class NormFwdTwoPassKernel:
     ):
         # Global scales, as in quantize_transpose_nvfp4_tuned_1D.cuh (without fast math), loaded
         # after x, so that the loads of x are issued first.
-        global_amax = mAmax[0]
-        s_enc = cute.arch.fmin(div_rn(Float32(FP8E4M3_MAX * FP4E2M1_MAX), global_amax), FLT_MAX)
-        if global_amax == Float32(0.0) or s_enc == Float32(0.0):
-            s_enc = Float32(1.0)
+        s_enc = Float32(1.0)
+        if cutlass.const_expr(self.cfg.WITH_AMAX):
+            global_amax = mAmax[0]
+            scale_max = 114688.0 if self.cfg.UE5M3 else FP8E4M3_MAX
+            s_enc = cute.arch.fmin(div_rn(Float32(scale_max * FP4E2M1_MAX), global_amax), FLT_MAX)
+            if global_amax == Float32(0.0) or s_enc == Float32(0.0):
+                s_enc = Float32(1.0)
         s_dec = rcp_rn(s_enc)
         s_enc_over_fp4_max = s_enc * Float32(1.0 / FP4E2M1_MAX)
         args = (xs, mus, rs, mGamma, mBeta, mZ, mS, row0, lrow0, col0, nvalid, M, blk)
@@ -269,10 +273,13 @@ class NormFwdTwoPassKernel:
                     amax = self._mask_amax(amax, row, M, col, masked)
                     # The 16-element block spans 2 neighbouring column lanes.
                     amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=self.TR))
-                    scale_bits = cvt_f32x2_to_fp8e4m3x2(
-                        Float32(0), cute.arch.fmin(amax * s_enc_over_fp4_max, FLT_MAX)
-                    )
-                    coeff = cute.arch.fmin(rcp_rn(e4m3_bits_to_f32(scale_bits) * s_dec), FLT_MAX)
+                    scale = cute.arch.fmin(amax * s_enc_over_fp4_max, FLT_MAX)
+                    if cutlass.const_expr(self.cfg.UE5M3):
+                        scale_bits, decoded = round_ue5m3_scale(scale)
+                    else:
+                        scale_bits = cvt_f32x2_to_fp8e4m3x2(Float32(0), scale)
+                        decoded = e4m3_bits_to_f32(scale_bits)
+                    coeff = cute.arch.fmin(rcp_rn(decoded * s_dec), FLT_MAX)
                     word = mul_cvt_f32x8_to_e2m1x8(
                         y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7], coeff
                     )
@@ -281,6 +288,4 @@ class NormFwdTwoPassKernel:
                         if in_row:
                             self._store_u32s(tZ, [word], lrow0 + r * self.TR, col // 8)
                             if (col // VEC) % 2 == 0:
-                                mS[row, col // NVFP4_BLOCK] = Uint8(scale_bits).bitcast(
-                                    cutlass.Float8E4M3FN
-                                )
+                                mS[row, col // NVFP4_BLOCK] = Uint8(scale_bits)

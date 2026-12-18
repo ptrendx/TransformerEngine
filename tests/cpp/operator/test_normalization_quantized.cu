@@ -1205,6 +1205,39 @@ TEST(NormNVFP4Test, AffinePrecision) {
   }
 }
 
+#if CUDA_VERSION >= 13040
+TEST(NormNVFP4Test, UE5M3Scales) {
+  if (getDeviceComputeCapability() != 107) GTEST_SKIP() << "UE5M3 normalization needs Rubin";
+  const CudnnNormSelection cudnn_selection(CudnnUse::kDisabled);
+  constexpr size_t rows = 128, cols = 256;
+  // Both stored scales exceed FP16's range. The effective scale is 65536 in either case.
+  constexpr float amax = 6.f * 65536.f;
+  auto [input, gamma, beta] = make_unit_norm_input(rows, cols, amax, amax / 2);
+  for (const auto norm : {NormType::LayerNorm, NormType::RMSNorm}) {
+    SCOPED_TRACE(normToString.at(norm));
+    NormStats stats(norm, rows);
+    for (const bool with_amax : {true, false}) {
+      SCOPED_TRACE(with_amax);
+      Tensor output("output", std::vector<size_t>{rows, cols}, DType::kFloat4E2M1, true, false,
+                    NVTE_NVFP4_1D_SCALING, DType::kFloat8UE5M3);
+      if (!with_amax) output.set_tensor_amax_nullptr();
+      const auto workspace_bytes = run_norm_fwd_v2(norm, input, gamma, beta, 0.f, output, stats.mu,
+                                                   stats.rsigma, sm_count(), false, nullptr);
+      if (cutedsl_runs_fwd(cols)) EXPECT_EQ(workspace_bytes, 1u);
+      output.to_cpu();
+      if (with_amax) EXPECT_EQ(output.amax(), amax);
+      const auto *scales = output.rowwise_cpu_scale_inv_ptr<fp8ue5m3>();
+      const auto *data = bytes(output.rowwise_cpu_dptr<fp4e2m1>());
+      for (size_t row = 0; row < rows; ++row) {
+        EXPECT_EQ(static_cast<float>(scales[row * (cols / 16)]), with_amax ? 114688.f : 65536.f);
+        EXPECT_EQ(data[row * (cols / 2)], 0xD7);  // +6 and -3
+      }
+      ASSERT_NO_FATAL_FAILURE(expect_no_cuda_error());
+    }
+  }
+}
+#endif
+
 class NormNVFP4TestSuite : public ::testing::TestWithParam<QuantCase> {};
 
 TEST_P(NormNVFP4TestSuite, TestNormNVFP4) { run_case(GetParam()); }

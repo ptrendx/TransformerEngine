@@ -7,7 +7,7 @@
 The register kernel keeps each input tile live through the statistics reduction and affine
 transform. Column-wise MXFP8 needs 32 rows for a block scale and can stage them in shared
 memory or read them twice. Split MXFP8 output reuses the inverse RMS from the rowwise pass.
-Current-scaled FP8 and NVFP4 use a second pass after the global amax is available.
+Current-scaled FP8 and two-level NVFP4 use a second pass after the global amax is available.
 """
 
 import logging
@@ -200,7 +200,7 @@ class NormFwdKernel(
         self.MAX_NORM_RCP = 1.0 / self.FP8_MAX
         # Formats computed by two kernels: statistics and amax, then normalization and
         # quantization with a scale from the global amax.
-        self.TWO_PASS = cfg.FMT in ("nvfp4", "fp8_current")
+        self.TWO_PASS = cfg.WITH_AMAX and cfg.FMT in ("nvfp4", "fp8_current")
         # CTAs per SM the kernels are compiled for (0: no bound, the compiler's choice).
         self.MIN_CTAS_PER_SM = 0
         self.GAMMA_CTAS = 0
@@ -842,7 +842,7 @@ def compile_norm_fwd(kernel_obj: NormFwdKernel | NormFwdScalarKernel):
     else:
         z_row = fake(cfg.OTYPE, (sym_m, n))
         s_row = fake(
-            cutlass.Float8E4M3FN,
+            cutlass.Uint8,
             (cute.sym_int32(divisibility=128), cute.sym_int32(divisibility=4)),
             4,
         )

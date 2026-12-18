@@ -220,6 +220,30 @@ def test_norm_quantizer_integration(norm, name, input_dtype, output_dtype):
     assert_quantized_buffers_equal(out, reference)
 
 
+@pytest.mark.parametrize("norm", NORMS)
+@pytest.mark.parametrize("single_level", [False, True])
+def test_norm_nvfp4_ue5m3(norm, single_level):
+    """Compare packed data and scales against a standalone cast of exact affine outputs."""
+    supported, reason = te.is_fp8_ue5m3_available(return_reason=True)
+    if not supported:
+        pytest.skip(reason)
+    x = alternating_unit_input(128, 2048, torch.bfloat16)
+    gamma = torch.linspace(0.5, 1.7, x.shape[1], device="cuda", dtype=x.dtype)
+    # Exercise a zero block, a subnormal scale, and saturation of a single-level scale.
+    gamma[:16] = 0
+    gamma[16:32] = 6 * 2**-17
+    gamma[32:48] = 6 * 2**17
+    beta = torch.zeros_like(gamma) if norm == "layernorm" else None
+    quantizer = NVFP4Quantizer(
+        columnwise=False, scale_dtype=te.DType.kFloat8UE5M3, disable_second_level_scale=single_level
+    )
+    with cudnn_norm_fwd(False):
+        out, _, _ = norm_fwd(norm, x, gamma, beta, quantizer, eps=0.0)
+    assert (out._amax_rowwise is None) == single_level
+    reference = x * gamma if beta is None else x * gamma + beta
+    assert_quantized_buffers_equal(out, quantizer(reference))
+
+
 def assert_quantized_buffers_equal(out, reference):
     """Compare all buffers allocated by the quantizer."""
     compared = 0

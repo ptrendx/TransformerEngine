@@ -35,7 +35,7 @@ MAX_CLUSTER_SIZE = 8  # the portable maximum
 WIDE_THREADS = 1024  # threads per SM up to which few long rows take wider clusters (see WIDE)
 
 NORMS = ("layernorm", "rmsnorm")
-_FORMATS = ("high_precision", "mxfp8", "nvfp4", "fp8_delayed", "fp8_current")
+_FORMATS = ("high_precision", "mxfp8", "nvfp4", "nvfp4_ue5m3", "fp8_delayed", "fp8_current")
 
 
 def fake_tensor(dtype, shape, align):
@@ -234,6 +234,23 @@ def e4m3_bits_to_f32(bits: Uint16) -> Float32:
 
 
 @cute.jit
+def round_ue5m3_scale(scale: Float32):
+    """Return the encoded scale and its FP32 value. UE5M3 can exceed the FP16 range."""
+    bits = cute.arch.inline_ptx(
+        "cvt.rn.satfinite.ue5m3x2.f32 {$w0}, {$r0}, {$r1};",
+        write_only_types=[Uint16],
+        read_only_args=[Float32(0), scale],
+    )
+    decoded = cute.arch.inline_ptx(
+        "{\n.reg.b32 h2;\n.reg.b16 lo, hi;\ncvt.rn.bf16x2.ue5m3x2 h2, {$r0};\n"
+        "mov.b32 {lo, hi}, h2;\ncvt.f32.bf16 {$w0}, lo;\n}",
+        write_only_types=[Float32],
+        read_only_args=[bits],
+    )
+    return bits, decoded
+
+
+@cute.jit
 def warp_max_f32(x: Float32) -> Float32:
     """The maximum of x over the warp, ignoring NaNs as max.f32 does."""
     # FP32 redux.sync is available on SM10x, including SM103.
@@ -336,15 +353,18 @@ class NormFwdConfig:
             if not (rowwise or colwise):
                 raise ValueError("MXFP8 output needs row-wise or column-wise data")
         else:
-            if otype != "Float4E2M1" or colwise or not rowwise or swizzled or not with_amax:
-                raise ValueError("NVFP4 output is row-wise only, with compact scales and amax")
+            if otype != "Float4E2M1" or colwise or not rowwise or swizzled:
+                raise ValueError("NVFP4 output is row-wise only, with compact scales")
+            if fmt == "nvfp4" and not with_amax:
+                raise ValueError("NVFP4 output with E4M3 scales needs an amax")
         self.NORM = norm
         self.IS_LAYERNORM = norm == "layernorm"
         self.ITYPE = str_to_cutlass_dtype(itype)
         self.WTYPE = str_to_cutlass_dtype(wtype)
         self.OTYPE = str_to_cutlass_dtype(otype)
         self.INPUT_BYTES = self.ITYPE.width // 8
-        self.FMT = fmt
+        self.UE5M3 = fmt == "nvfp4_ue5m3"
+        self.FMT = "nvfp4" if self.UE5M3 else fmt
         self.ROWWISE = rowwise
         self.COLWISE = colwise
         self.SWIZZLED = swizzled

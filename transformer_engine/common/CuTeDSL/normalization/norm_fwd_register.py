@@ -134,6 +134,8 @@ class NormFwdRegisterKernel:
         args = (xs, mus, rs, mGamma, mBeta, row0, lrow0, col0, nvalid, M, blk)
         if cutlass.const_expr(is_mxfp8):
             self._mxfp8(*args, mZRow, mSRow, mZCol, mSCol, masked)
+        elif cutlass.const_expr(self.cfg.FMT == "nvfp4"):
+            self._nvfp4_quantize(*args, mZRow, mSRow, None, masked)
         elif cutlass.const_expr(self.cfg.FMT == "fp8_delayed"):
             amax = self._fp8(*args, mZRow, scale, amax, masked)
         else:

@@ -38,7 +38,8 @@ enum class NormOutputFormat : uint32_t {
   kMXFP8 = 1,
   kNVFP4 = 2,
   kFP8Delayed = 3,
-  kFP8Current = 4
+  kFP8Current = 4,
+  kNVFP4UE5M3 = 5
 };
 
 inline const char *norm_output_format_to_str(NormOutputFormat format) {
@@ -47,6 +48,8 @@ inline const char *norm_output_format_to_str(NormOutputFormat format) {
       return "mxfp8";
     case NormOutputFormat::kNVFP4:
       return "nvfp4";
+    case NormOutputFormat::kNVFP4UE5M3:
+      return "nvfp4_ue5m3";
     case NormOutputFormat::kFP8Delayed:
       return "fp8_delayed";
     case NormOutputFormat::kFP8Current:
@@ -257,21 +260,27 @@ inline std::optional<NormFwdConfig> make_norm_fwd_cutedsl_config(
       config.variant = normalization::NormFwdVariant::kMxfp8Split;
     }
   } else if (is_nvfp4_scaling(z.scaling_mode)) {
-    config.format = NormOutputFormat::kNVFP4;
+    const bool ue5m3 = z.scale_inv.dtype == DType::kFloat8UE5M3;
+    config.format = ue5m3 ? NormOutputFormat::kNVFP4UE5M3 : NormOutputFormat::kNVFP4;
     config.otype = DType::kFloat4E2M1;
-    config.with_amax = true;
+    config.with_amax = z.amax.dptr != nullptr;
     if (!config.rowwise || config.colwise) {
       *reason =
           "NVFP4 output must be row-wise only (column-wise data is quantized from a temporary).";
       return std::nullopt;
     }
-    if (config.swizzled || z.row_scaled_nvfp4 || z.scale_inv.dtype != DType::kFloat8E4M3 ||
-        z.get_nvfp4_scale_max() != 448) {
-      *reason = "NVFP4 output requires compact E4M3 block scales with a single global scale.";
+    if (ue5m3 && (sm_arch != 107 || CUDA_VERSION < 13040)) {
+      *reason = "NVFP4 with UE5M3 scales requires compute capability 10.7 and CUDA 13.4 or newer.";
       return std::nullopt;
     }
-    if (z.amax.dptr == nullptr) {
-      *reason = "NVFP4 output requires a global amax tensor.";
+    if (config.swizzled || z.row_scaled_nvfp4 ||
+        (!ue5m3 && z.scale_inv.dtype != DType::kFloat8E4M3) ||
+        z.get_nvfp4_scale_max() != (ue5m3 ? 114688 : 448)) {
+      *reason = "NVFP4 output requires compact E4M3 or UE5M3 block scales with their full range.";
+      return std::nullopt;
+    }
+    if (!config.with_amax && (!ue5m3 || z.columnwise_amax.dptr != nullptr)) {
+      *reason = "Single-level NVFP4 requires UE5M3 scales and no global amax.";
       return std::nullopt;
     }
   } else if (is_fp8_dtype(z.data.dtype) && z.scaling_mode == NVTE_DELAYED_TENSOR_SCALING) {
@@ -424,7 +433,10 @@ inline bool norm_fwd_cutedsl(const NVTE_Norm_Type norm, const Tensor &x, const T
     if (tensor_scaled) {
       mSRow = DLTensorWrapper(single(z->scale_inv), false, device);
     } else if (config->format != NormOutputFormat::kHighPrecision) {
-      mSRow = DLTensorWrapper(z->scale_inv, true, device);
+      // DLPack has no UE5M3 dtype. The compiled NVFP4 kernel stores scale bytes.
+      NVTEBasicTensor scales = z->scale_inv;
+      if (is_nvfp4_scaling(z->scaling_mode)) scales.dtype = kNVTEByte;
+      mSRow = DLTensorWrapper(scales, true, device);
     }
   }
   if (config->colwise) {
@@ -437,8 +449,8 @@ inline bool norm_fwd_cutedsl(const NVTE_Norm_Type norm, const Tensor &x, const T
   if (config->with_amax) {
     mAmax = DLTensorWrapper(single(z->amax), false, device);
   }
-  if (config->format == NormOutputFormat::kNVFP4 ||
-      config->format == NormOutputFormat::kFP8Current) {
+  const bool nvfp4_amax = is_nvfp4_scaling(z->scaling_mode) && config->with_amax;
+  if (nvfp4_amax || config->format == NormOutputFormat::kFP8Current) {
     // Delayed scaling accumulates into the caller's amax across calls.
     NVTE_CHECK_CUDA(cudaMemsetAsync(z->amax.dptr, 0, sizeof(float), stream));
   }
@@ -447,8 +459,7 @@ inline bool norm_fwd_cutedsl(const NVTE_Norm_Type norm, const Tensor &x, const T
     kernel->function(&mX, &mGamma, &mBeta, &mZRow, &mSRow, &mZCol, &mSCol, &mMu, &mRsigma, &mAmax,
                      epsilon, sm_count, budgets[0], budgets[1], static_cast<void *>(launch_stream));
   });
-  if (config->format == NormOutputFormat::kNVFP4 && z->columnwise_amax.dptr != nullptr &&
-      z->columnwise_amax.dptr != z->amax.dptr) {
+  if (nvfp4_amax && z->columnwise_amax.dptr != nullptr && z->columnwise_amax.dptr != z->amax.dptr) {
     NVTE_CHECK_CUDA(cudaMemcpyAsync(z->columnwise_amax.dptr, z->amax.dptr, sizeof(float),
                                     cudaMemcpyDeviceToDevice, stream));
   }
