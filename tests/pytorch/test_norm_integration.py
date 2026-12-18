@@ -666,12 +666,14 @@ def test_rubin_rmsnorm_mxfp8_varied_rows(cols):
         ("layernorm", 7168, 4096, True, False, 0, True),
         ("rmsnorm", 4096, 8192, True, False, 12, True),
         ("rmsnorm", 7168, 8192, True, False, 0, False),
-        ("rmsnorm", 7680, 8192, True, False, 0, False),
+        ("rmsnorm", 7680, 2048, True, False, 0, False),
+        ("rmsnorm", 7680, 2048, True, False, 0, True),
         ("rmsnorm", 4096, 4096, True, True, 0, True),
         ("rmsnorm", 4096, 4096, False, True, 0, True),
+        ("rmsnorm", 12288, 128, True, True, 0, True),
         # Cross the row threshold for separate rowwise and columnwise passes.
-        ("rmsnorm", 6144, 8192, True, True, 0, True),
-        ("rmsnorm", 6144, 8192, True, True, 0, False),
+        ("rmsnorm", 6144, 4096, True, True, 0, True),
+        ("rmsnorm", 7552, 8192, True, True, 0, False),
     ],
 )
 def test_rubin_mxfp8_interleaved_rows(norm, cols, rows, rowwise, colwise, margin, swizzled):

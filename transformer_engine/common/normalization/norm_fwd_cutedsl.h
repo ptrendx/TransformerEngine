@@ -251,12 +251,10 @@ inline std::optional<NormFwdConfig> make_norm_fwd_cutedsl_config(
       *reason = "the MXFP8 output needs FP8 data of one type, row-wise and/or column-wise.";
       return std::nullopt;
     }
-    // The column pass packs scales for complete 128 x 128 tiles and uses 32-bit offsets.
     if (sm_arch == 107 && norm == NVTE_Norm_Type::RMSNorm && config.rowwise && config.colwise &&
         !config.row_loop && !zero_centered_gamma && config.itype == DType::kBFloat16 &&
-        config.wtype == DType::kBFloat16 && config.otype == DType::kFloat8E4M3 && rows >= 8192 &&
-        rows % 128 == 0 && cols >= 4096 && cols <= 32768 && cols % 128 == 0 &&
-        rows <= INT32_MAX / cols) {
+        config.wtype == DType::kBFloat16 && config.otype == DType::kFloat8E4M3 &&
+        normalization::use_split_mxfp8_shape(rows, cols)) {
       config.variant = normalization::NormFwdVariant::kMxfp8Split;
     }
   } else if (is_nvfp4_scaling(z.scaling_mode)) {

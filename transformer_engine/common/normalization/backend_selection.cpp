@@ -468,7 +468,8 @@ bool cutedsl_preferred(const NormCase &c) {
                             c.itype == DType::kBFloat16 && c.wtype == DType::kBFloat16 &&
                             c.otype == DType::kFloat8E4M3;
   if (arch == 107 && bf16_to_e4m3 && c.format == NormFwdFormat::kMXFP8Columnwise && c.rowwise &&
-      c.stats && !c.reserved_sms && c.rows < 512 && c.cols <= 8192) {
+      c.stats && !c.reserved_sms && c.rows < 512 &&
+      (c.cols <= 8192 || use_split_mxfp8_shape(c.rows, c.cols))) {
     return true;
   }
   if (arch == 100 && bf16_to_e4m3) {

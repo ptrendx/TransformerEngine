@@ -423,11 +423,14 @@ class NormFwdKernel(
             # Two rows per thread amortize gamma loads and scale addressing on large grids.
             wide_blackwell = tuning_arch == 100 and cfg.N > 4096
             if self.ROWS == 1 or (wide_blackwell and tr == 2 and w == 8):
-                self.SMALL_N_MIN_ROWS = 5120 if wide_blackwell else 8192
-                # Six warps divide 30 iterations evenly and keep masked row pairs at five
-                # vectors per thread per row instead of eight.
-                if not cfg.SWIZZLED and self.ITERS == 30:
-                    w = 6
+                if tuning_arch == 107:
+                    self.SMALL_N_MIN_ROWS = 2048
+                    # Six warps divide 30 iterations evenly, keeping five vectors per
+                    # thread per row instead of eight.
+                    if self.ITERS == 30:
+                        w = 6
+                else:
+                    self.SMALL_N_MIN_ROWS = 5120 if wide_blackwell else 8192
                 self.SMALL_N = NormFwdKernel(cfg, sm_arch, NormFwdLayout(1, 2, w, k))
         self.TUNE_PERSISTENT_GRID = self.tunes_persistent_grid(tuning_arch)
         self.INTERLEAVE_TILES = self._interleave_tiles()

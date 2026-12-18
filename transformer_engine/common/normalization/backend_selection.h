@@ -59,6 +59,15 @@ enum class NormFwdVariant : uint8_t {
   kMxfp8Split,
 };
 
+// The column pass requires complete 128 x 128 tiles and uses 32-bit offsets.
+// Beyond 8192 columns the fused tile no longer fits. For narrower rows the
+// split path pays off sooner when paired rows can reuse gamma.
+inline bool use_split_mxfp8_shape(size_t rows, size_t cols) {
+  const size_t min_rows = cols % 256 == 0 ? 4096 : 8192;
+  return cols >= 4096 && cols <= 32768 && cols % 128 == 0 && rows % 128 == 0 &&
+         rows <= INT32_MAX / cols && (cols > 8192 || rows >= min_rows);
+}
+
 NormFwdVariant bf16_fwd_variant(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma,
                                 const Tensor &z, int available_sms, bool zero_centered_gamma);
 
