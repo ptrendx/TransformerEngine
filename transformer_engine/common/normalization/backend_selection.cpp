@@ -228,6 +228,13 @@ const std::vector<Table> &tables() {
           .cols(1280, 1408)
           .cols_multiple(128),
       prefer(kFwd)
+          .only(kNVFP4)
+          .bf16_to(DType::kFloat4E2M1)
+          .reserved(false)
+          .rows(4096, kAnySize)
+          .cols(128, 1024)
+          .cols_multiple(128),
+      prefer(kFwd)
           .only(kFP8Current)
           .bf16_to(DType::kFloat8E4M3)
           .reserved(false)

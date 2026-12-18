@@ -222,12 +222,13 @@ def test_norm_quantizer_integration(norm, name, input_dtype, output_dtype):
 
 @pytest.mark.parametrize("norm", NORMS)
 @pytest.mark.parametrize("single_level", [False, True])
-def test_norm_nvfp4_ue5m3(norm, single_level):
+@pytest.mark.parametrize("rows, cols", [(128, 2048), (4096, 512)])
+def test_norm_nvfp4_ue5m3(norm, single_level, rows, cols):
     """Compare packed data and scales against a standalone cast of exact affine outputs."""
     supported, reason = te.is_fp8_ue5m3_available(return_reason=True)
     if not supported:
         pytest.skip(reason)
-    x = alternating_unit_input(128, 2048, torch.bfloat16)
+    x = alternating_unit_input(rows, cols, torch.bfloat16)
     gamma = torch.linspace(0.5, 1.7, x.shape[1], device="cuda", dtype=x.dtype)
     # Exercise a zero block, a subnormal scale, and saturation of a single-level scale.
     gamma[:16] = 0

@@ -96,12 +96,22 @@ def _narrow_layout(cfg: NormFwdConfig, sm_arch: Optional[int], layout: NormFwdLa
     """Choose independent warp rows for CTAs that process narrow rows."""
     if sm_arch not in (100, 107) or cfg.ROW_LOOP:
         return None
-    if (
+    fp8_current = (
         cfg.FMT == "fp8_current"
-        and cfg.ITYPE is cfg.WTYPE is cutlass.BFloat16
         and cfg.OTYPE is cutlass.Float8E4M3FN
-        and (sm_arch == 100 or not cfg.ZERO_CENTERED_GAMMA)
         and (256 if sm_arch == 100 else 384) <= cfg.N <= 1024
+    )
+    nvfp4 = (
+        cfg.FMT == "nvfp4"
+        and sm_arch == 107
+        and not cfg.IS_LAYERNORM
+        and cfg.N <= 1024
+        and cfg.N % 128 == 0
+    )
+    if (
+        (fp8_current or nvfp4)
+        and cfg.ITYPE is cfg.WTYPE is cutlass.BFloat16
+        and (sm_arch == 100 or not cfg.ZERO_CENTERED_GAMMA)
     ):
         rows_per_warp = 4 if cfg.N <= 512 else 2
         row_warps = 8 if cfg.N == 256 or (cfg.N == 1024 and not cfg.IS_LAYERNORM) else 4
@@ -246,7 +256,7 @@ class NormFwdKernel(
                     and not cfg.WITH_AMAX
                     and cfg.ITYPE is cfg.WTYPE is cfg.OTYPE is cutlass.BFloat16
                 )
-                or (cfg.FMT == "fp8_current" and row_warps > 1)
+                or (cfg.FMT in ("fp8_current", "nvfp4") and row_warps > 1)
             )
         )
         if row_warps != 1 and (w != 1 or k != 1):
