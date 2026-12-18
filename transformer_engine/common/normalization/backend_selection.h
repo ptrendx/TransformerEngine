@@ -56,6 +56,7 @@ enum class NormFwdVariant : uint8_t {
   kEightWarpRow,
   kIndependentWarpRows,
   kScalar,
+  kMxfp8Split,
 };
 
 NormFwdVariant bf16_fwd_variant(NVTE_Norm_Type norm, const Tensor &x, const Tensor &gamma,

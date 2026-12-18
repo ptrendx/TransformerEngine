@@ -18,6 +18,7 @@ from transformer_engine.common.CuTeDSL.utils import (
 )
 from transformer_engine.common.CuTeDSL.normalization.norm_fwd_common import (
     VEC,
+    MXFP8_BLOCK,
     widen_x2,
     narrow_x2,
     unpack_f32x2,
@@ -118,7 +119,7 @@ class NormFwdRegisterKernel:
         row0, lrow0, col0, warp, tr, tcl, rank = self._coords(blk)
         nvalid = self._num_valid(warp, rank)
         tX = self._rows_tile(mX, blk)
-        mask_input = masked or not self.SWIZZLED_ROW_TILE
+        mask_input = masked or not self.MXFP8_ROW_TILE
         if cutlass.const_expr(stage_gamma):
             mGamma = self._stage_gamma(mGamma, col0)
         xs = self._load_x(tX, row0, lrow0, col0, nvalid, M, mask_input)
@@ -222,7 +223,7 @@ class NormFwdRegisterKernel:
         """MXFP8 quantization of the thread's register-resident vectors."""
         tZRow = self._rows_tile(mZRow, blk, 4) if cutlass.const_expr(self.cfg.ROWWISE) else None
         tZCol = self._rows_tile(mZCol, blk, 4) if cutlass.const_expr(self.cfg.COLWISE) else None
-        if cutlass.const_expr(self.SWIZZLED_ROW_TILE):
+        if cutlass.const_expr(self.MXFP8_ROW_TILE and self.cfg.SWIZZLED):
             # Within a 32-row group the swizzle is affine. Each column iteration
             # advances by whole 128-column tiles, so every store uses a constant offset.
             tidx, _, _ = cute.arch.thread_idx()
@@ -231,6 +232,17 @@ class NormFwdRegisterKernel:
             base = cute.domain_offset(origin, mSRow).iterator
             layout = cute.make_layout(
                 (self.RPT, self.CPT), stride=(self.TR * 16, self.COLS_PER_ITER // 128 * 512)
+            )
+            tSRow = cute.make_tensor(base, layout)
+        elif cutlass.const_expr(self.MXFP8_ROW_TILE):
+            # Compact scales use the padded row stride. Each group of four
+            # column lanes shares a scale and advances by whole blocks.
+            tidx, _, _ = cute.arch.thread_idx()
+            stride = mSRow.layout.stride[0]
+            lane = tidx // self.TR
+            base = mSRow.iterator + Int64(row0) * Int64(stride) + (lane >> 2)
+            layout = cute.make_layout(
+                (self.RPT, self.CPT), stride=(self.TR * stride, self.COLS_PER_ITER // MXFP8_BLOCK)
             )
             tSRow = cute.make_tensor(base, layout)
         else:

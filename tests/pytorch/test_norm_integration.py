@@ -640,9 +640,11 @@ def test_rubin_rmsnorm_mxfp8_varied_rows(cols):
     [
         ("layernorm", 7168, 4096, True, False, 0, True),
         ("rmsnorm", 4096, 8192, True, False, 12, True),
+        ("rmsnorm", 7168, 8192, True, False, 0, False),
+        ("rmsnorm", 7680, 8192, True, False, 0, False),
         ("rmsnorm", 4096, 4096, True, True, 0, True),
         ("rmsnorm", 4096, 4096, False, True, 0, True),
-        # Cross the 48 Mi element threshold for pairing dual MXFP8 tile loads.
+        # Cross the row threshold for separate rowwise and columnwise passes.
         ("rmsnorm", 6144, 8192, True, True, 0, True),
         ("rmsnorm", 6144, 8192, True, True, 0, False),
     ],
@@ -654,7 +656,7 @@ def test_rubin_mxfp8_interleaved_rows(norm, cols, rows, rowwise, colwise, margin
     quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=colwise)
     quantizer.optimize_for_gemm = swizzled
     # Compact layouts leave scale padding undefined. Compare complete scale tiles.
-    delta = (32 if swizzled else 128) if colwise else 1
+    delta = (32 if colwise else 1) if swizzled else 128
     # Opposite signs give exact zero means. Powers of two give exact inverse RMS
     # while varying both the saved statistics and the payload across rows.
     signs = torch.randint(2, (rows + delta, cols // 2), dtype=torch.int8, device="cuda") * 2 - 1
@@ -859,6 +861,8 @@ def test_rmsnorm_backward_without_clusters(monkeypatch):
         (512, 7168, True),
         (2048, 6144, False),
         (2048, 7168, False),
+        (16384, 7168, False),
+        (16384, 7168, True),
     ],
 )
 def test_rubin_dual_mxfp8_rmsnorm(rows, cols, swizzled, monkeypatch):
@@ -876,15 +880,22 @@ def test_rubin_dual_mxfp8_rmsnorm(rows, cols, swizzled, monkeypatch):
         with monkeypatch.context() as environment:
             environment.delenv("NVTE_NORM_FWD_USE_CUDNN", raising=False)
             CORE_LIB.nvte_reset_cudnn_norm_selection()
-            eager, _, _ = forward()
+            forward()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 out, _, rsigma = forward()
+            # Change the data and inverse RMS without introducing zeros, whose sign may
+            # differ between the fused column cast and the standalone quantizer.
+            x[:, ::2].mul_(-2)
+            eager, _, _ = forward()
             graph.replay()
     finally:
         CORE_LIB.nvte_reset_cudnn_norm_selection()
 
     assert_quantized_buffers_equal(out, eager)
+    if rows == 16384:
+        normalized = x.float() * rsigma.reshape(-1, 1) * gamma.float()
+        assert_quantized_buffers_equal(out, quantizer(normalized))
     torch.testing.assert_close(
         rsigma, (x.float().square().mean(1) + EPS).rsqrt(), rtol=1e-5, atol=0
     )

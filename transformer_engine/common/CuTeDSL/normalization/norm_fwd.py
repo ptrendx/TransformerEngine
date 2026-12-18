@@ -6,8 +6,8 @@
 
 The register kernel keeps each input tile live through the statistics reduction and affine
 transform. Column-wise MXFP8 needs 32 rows for a block scale and can stage them in shared
-memory or read them twice. Current-scaled FP8 and NVFP4 use a second pass after the global
-amax is available.
+memory or read them twice. Split MXFP8 output reuses the inverse RMS from the rowwise pass.
+Current-scaled FP8 and NVFP4 use a second pass after the global amax is available.
 """
 
 import logging
@@ -81,6 +81,7 @@ class NormFwdVariant(IntEnum):
     EIGHT_WARP_ROW = 6
     INDEPENDENT_WARP_ROWS = 7
     SCALAR = 8
+    MXFP8_SPLIT = 9
 
 
 def _supports_staged_gamma(sm_arch: Optional[int]) -> bool:
@@ -185,6 +186,7 @@ class NormFwdKernel(
         self.ROW_LOOP = cfg.ROW_LOOP
         self.CLUSTER_LAUNCH = sm_arch is None or sm_arch >= 90
         self.TUNE_PERSISTENT_GRID = False
+        self.column_pass = None
         # Scaling factors are padded to 128 columns (four 32-column blocks) in both layouts.
         self.N_PADDED = math.ceil(cfg.N / 128) * 128
         # RMSNorm reduces the sums of squares scaled by 2^-k, 2^k >= 2N, so that the sum of a row
@@ -285,8 +287,9 @@ class NormFwdKernel(
         # 128 columns) is written as zero, like TE's quantization does: the grid covers the
         # padding rows, and the padding columns are within the iterations of a row.
         self.ZERO_PADDING = cfg.FMT == "mxfp8" and cfg.SWIZZLED
-        self.SWIZZLED_ROW_TILE = (
-            self.ZERO_PADDING
+        use_row_tile = (
+            cfg.FMT == "mxfp8"
+            and (cfg.SWIZZLED or (tuning_arch == 107 and cfg.N >= 4096))
             and not (self.LN or self.STREAM or cfg.ROW_LOOP or cfg.ZERO_CENTERED_GAMMA)
             and cfg.ITYPE is cfg.WTYPE is cutlass.BFloat16
             and cfg.OTYPE is cutlass.Float8E4M3FN
@@ -294,6 +297,12 @@ class NormFwdKernel(
             and 2048 <= cfg.N <= 8192
             and k == 1
         )
+        swizzled_row_tile = use_row_tile and cfg.SWIZZLED
+        compact_row_pair = use_row_tile and not cfg.SWIZZLED and rpt == 2
+        self.MXFP8_ROW_TILE = swizzled_row_tile or compact_row_pair
+        # Compact scales need no padding stores. Mask an odd final row in the same grid.
+        if compact_row_pair:
+            self.SINGLE_GRID = True
         if self.ZERO_PADDING and self.ITERS * self.ITER_COLS < self.N_PADDED:
             raise ValueError(f"layout {layout} does not cover the padded scaling factors")
         # Unroll factors of the two passes of the streaming kernel.
@@ -353,7 +362,7 @@ class NormFwdKernel(
         # The kernels launched for few rows (WIDE, FEW_ROWS) prefetch gamma and beta.
         self.PREFETCH_PARAMS = few_rows and prefetch_params(prefetch_arch, self)
         if (
-            self.SWIZZLED_ROW_TILE
+            swizzled_row_tile
             and (self.TR, self.RPT) == (1, 2)
             and not (few_rows or self.PARTIAL)
             and self.CPT <= 5
@@ -400,11 +409,15 @@ class NormFwdKernel(
                 # Four warps need a larger grid to beat an eight-warp single-row CTA.
                 if self.ROWS == 1 and w == 8:
                     self.SMALL_N_MIN_ROWS = 8192
-        elif default_layout and self.SWIZZLED_ROW_TILE:
+        elif default_layout and use_row_tile:
             # Two rows per thread amortize gamma loads and scale addressing on large grids.
             wide_blackwell = tuning_arch == 100 and cfg.N > 4096
             if self.ROWS == 1 or (wide_blackwell and tr == 2 and w == 8):
                 self.SMALL_N_MIN_ROWS = 5120 if wide_blackwell else 8192
+                # Six warps divide 30 iterations evenly and keep masked row pairs at five
+                # vectors per thread per row instead of eight.
+                if not cfg.SWIZZLED and self.ITERS == 30:
+                    w = 6
                 self.SMALL_N = NormFwdKernel(cfg, sm_arch, NormFwdLayout(1, 2, w, k))
         self.TUNE_PERSISTENT_GRID = self.tunes_persistent_grid(tuning_arch)
         self.INTERLEAVE_TILES = self._interleave_tiles()
@@ -534,6 +547,7 @@ class NormFwdKernel(
             + (f", MIN_CTAS_PER_SM={self.MIN_CTAS_PER_SM}" if self.MIN_CTAS_PER_SM else "")
             + (f", K_WIDE={self.WIDE.K}" if self.WIDE is not None else "")
             + (", PREFETCH" if self.PREFETCH_PARAMS else "")
+            + (", split MXFP8" if self.column_pass is not None else "")
             + (", FEW_ROWS" if self.FEW_ROWS is not None else "")
             + (f", ROW_WARPS={self.ROW_WARPS}" if self.ROW_WARPS > 1 else "")
             + (", asynchronous row sums" if self.ASYNC_ROW_SUMS else "")
@@ -570,7 +584,8 @@ class NormFwdKernel(
             )
         # Row blocks along x (no 65535 limit), the CTAs of a cluster along y.
         num_blocks = self._num_blocks(M)
-        tensors = (mX, mGamma, mBeta, mZRow, mSRow, mZCol, mSCol, mMu, mRsigma, mAmax, epsilon)
+        col = (None, None) if cutlass.const_expr(self.column_pass is not None) else (mZCol, mSCol)
+        tensors = (mX, mGamma, mBeta, mZRow, mSRow, *col, mMu, mRsigma, mAmax, epsilon)
         if cutlass.const_expr(self.ROW_LOOP):
             # Each CTA loops over row blocks and masks the final partial block.
             grid_x = self._persistent_grid(num_blocks, sm_count, stats_ctas_per_sm)
@@ -602,6 +617,9 @@ class NormFwdKernel(
                 self._launch_many_rows(tensors, stream, M, num_blocks, sm_count)
         else:
             self._launch_many_rows(tensors, stream, M, num_blocks, sm_count)
+
+        if cutlass.const_expr(self.column_pass is not None):
+            self.column_pass(mX, mGamma, mZCol, mSCol, mRsigma, stream)
 
     @cute.jit
     def _persistent_grid(self, num_blocks, sm_count, ctas_per_sm):
@@ -808,7 +826,7 @@ def compile_norm_fwd(kernel_obj: NormFwdKernel | NormFwdScalarKernel):
                 (cute.sym_int32(divisibility=128), cute.sym_int32(divisibility=4)),
                 4,
             )
-        if cfg.COLWISE:
+        if cfg.COLWISE or kernel_obj.column_pass is not None:
             z_col = fake(cfg.OTYPE, (sym_m, n))
             s_col = fake(
                 cutlass.Float8E8M0FNU,
@@ -890,7 +908,7 @@ def get_norm_fwd_function_v2(
                 otype,
                 fmt,
                 rowwise,
-                colwise,
+                colwise and selection != NormFwdVariant.MXFP8_SPLIT,
                 swizzled,
                 with_amax,
                 zero_centered_gamma,
@@ -904,8 +922,13 @@ def get_norm_fwd_function_v2(
             sm_arch = 10 * major + minor
             if cfg.SCALAR:
                 kernel = NormFwdScalarKernel(cfg, sm_arch)
-            elif selection == NormFwdVariant.DEFAULT:
+            elif selection in (NormFwdVariant.DEFAULT, NormFwdVariant.MXFP8_SPLIT):
                 kernel = NormFwdKernel(cfg, sm_arch)
+                if selection == NormFwdVariant.MXFP8_SPLIT:
+                    from .norm_fwd_mxfp8_column import NormFwdMxfp8ColumnKernel
+
+                    # Reread X with the inverse RMS saved by the ordinary rowwise launch.
+                    kernel.column_pass = NormFwdMxfp8ColumnKernel(cfg)
             elif selection == NormFwdVariant.EIGHT_WARP_ROW:
                 kernel = NormFwdKernel(cfg, sm_arch, NormFwdLayout(1, 1, 8, 1))
                 kernel.PREFETCH_PARAMS = cfg.ROW_LOOP

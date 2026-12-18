@@ -841,7 +841,7 @@ class NormFwdBlocks:
                     if in_row:
                         self._store_u32s(tZRow, words, lrow, col // 4)
                 if (col // VEC) % 4 == 0:
-                    if cutlass.const_expr(self.SWIZZLED_ROW_TILE):
+                    if cutlass.const_expr(self.MXFP8_ROW_TILE):
                         self._store_scale(mSRow, r, j, e8m0, row_ok, col, in_row)
                     else:
                         self._store_scale(mSRow, row, col // MXFP8_BLOCK, e8m0, row_ok, col, in_row)
